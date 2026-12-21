@@ -9,7 +9,7 @@ Pick ONE provider and set the environment variables:
   Groq (free tier, fast)  ->  key from https://console.groq.com
       LLM_API_KEY=your-groq-key
       LLM_BASE_URL=https://api.groq.com/openai/v1
-      LLM_MODEL=llama-3.3-70b-versatile
+      LLM_MODEL=openai/gpt-oss-120b
 
   Google Gemini (free tier)  ->  key from https://aistudio.google.com
       LLM_API_KEY=your-gemini-key
@@ -51,7 +51,7 @@ from pathlib import Path
 from openai import OpenAI
 from pypdf import PdfReader
 
-MODEL = os.environ.get("LLM_MODEL", "llama-3.3-70b-versatile")
+MODEL = os.environ.get("LLM_MODEL", "openai/gpt-oss-120b")
 BASE_URL = os.environ.get("LLM_BASE_URL", "https://api.groq.com/openai/v1")
 DOCS_DIR = Path("docs")
 INDEX_FILE = Path("index.json")
