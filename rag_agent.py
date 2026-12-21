@@ -1,9 +1,28 @@
 """
-Chat with your documents: a RAG agent with citations.
+Chat with your documents: a RAG agent with citations. Works with FREE LLM providers.
 
 Setup:
-    pip install anthropic chromadb pypdf
-    export ANTHROPIC_API_KEY="your-key"
+    pip install openai chromadb pypdf
+
+Pick ONE provider and set three environment variables:
+
+  Groq (free tier, fast)  ->  key from https://console.groq.com
+      LLM_API_KEY=your-groq-key
+      LLM_BASE_URL=https://api.groq.com/openai/v1
+      LLM_MODEL=llama-3.3-70b-versatile
+
+  Google Gemini (free tier)  ->  key from https://aistudio.google.com
+      LLM_API_KEY=your-gemini-key
+      LLM_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai/
+      LLM_MODEL=gemini-2.5-flash        (use a current model name from Google's docs)
+
+  Ollama (100% free, runs on your own computer)  ->  https://ollama.com
+      ollama pull llama3.1
+      LLM_API_KEY=ollama
+      LLM_BASE_URL=http://localhost:11434/v1
+      LLM_MODEL=llama3.1
+
+Free-tier limits and model names change over time, so check each provider's docs.
 
 Usage:
     1. Put your PDFs / .txt / .md files in a folder called ./docs
@@ -11,23 +30,26 @@ Usage:
        python rag_agent.py ingest     (only index, no chat)
 
 How it works:
-    INGEST: file -> pages -> overlapping chunks -> embeddings -> ChromaDB (saved on disk)
-    CHAT:   question -> agent decides to call search_documents (as many times as it
-            needs) -> retrieved chunks -> answer with (file, page) citations
+    INGEST: file -> pages -> overlapping chunks -> local embeddings -> ChromaDB (on disk)
+    CHAT:   question -> agent calls search_documents as needed -> retrieved chunks
+            -> answer with (file, page) citations
 
-Embeddings run locally through Chroma's default model (no extra API key needed;
-the model downloads once on first run). Only the answering step uses Claude.
+Embeddings run locally through Chroma's default model, so only the answering step
+uses an LLM provider.
 """
 
 import hashlib
+import json
+import os
 import sys
 from pathlib import Path
 
-import anthropic
 import chromadb
+from openai import OpenAI
 from pypdf import PdfReader
 
-MODEL = "claude-sonnet-5-5"
+MODEL = os.environ.get("LLM_MODEL", "llama-3.3-70b-versatile")
+BASE_URL = os.environ.get("LLM_BASE_URL", "https://api.groq.com/openai/v1")
 DOCS_DIR = Path("docs")
 DB_DIR = "chroma_db"
 CHUNK_SIZE = 1000      # characters per chunk
@@ -35,7 +57,7 @@ CHUNK_OVERLAP = 150    # shared characters between neighbouring chunks
 TOP_K = 5              # chunks returned per search
 MAX_STEPS = 8
 
-client = anthropic.Anthropic()
+client = OpenAI(base_url=BASE_URL, api_key=os.environ.get("LLM_API_KEY") or "missing")
 chroma = chromadb.PersistentClient(path=DB_DIR)
 collection = chroma.get_or_create_collection(
     "documents", metadata={"hnsw:space": "cosine"}
@@ -105,7 +127,7 @@ def ingest() -> None:
 
 
 # --------------------------------------------------------------------------
-# 2. TOOL: semantic search over the indexed documents
+# 2. TOOLS
 # --------------------------------------------------------------------------
 
 
@@ -129,22 +151,28 @@ TOOL_FUNCTIONS = {"search_documents": search_documents, "list_documents": list_d
 
 TOOLS = [
     {
-        "name": "search_documents",
-        "description": (
-            "Semantic search over the user's uploaded documents. Returns the most "
-            "relevant passages with their file name and page number. Call it several "
-            "times with different queries if the first search is not enough."
-        ),
-        "input_schema": {
-            "type": "object",
-            "properties": {"query": {"type": "string", "description": "What to look for"}},
-            "required": ["query"],
+        "type": "function",
+        "function": {
+            "name": "search_documents",
+            "description": (
+                "Semantic search over the user's uploaded documents. Returns the most "
+                "relevant passages with file name and page number. Call it several "
+                "times with different queries if the first search is not enough."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string", "description": "What to look for"}},
+                "required": ["query"],
+            },
         },
     },
     {
-        "name": "list_documents",
-        "description": "List the names of all indexed documents.",
-        "input_schema": {"type": "object", "properties": {}},
+        "type": "function",
+        "function": {
+            "name": "list_documents",
+            "description": "List the names of all indexed documents.",
+            "parameters": {"type": "object", "properties": {}},
+        },
     },
 ]
 
@@ -163,42 +191,47 @@ SYSTEM_PROMPT = """You are a document Q&A assistant.
 def ask(question: str, history: list) -> tuple[str, list]:
     history.append({"role": "user", "content": question})
 
-    for step in range(1, MAX_STEPS + 1):
-        response = client.messages.create(
+    for _ in range(MAX_STEPS):
+        response = client.chat.completions.create(
             model=MODEL,
             max_tokens=2000,
-            system=SYSTEM_PROMPT,
+            messages=[{"role": "system", "content": SYSTEM_PROMPT}] + history,
             tools=TOOLS,
-            messages=history,
         )
-        history.append({"role": "assistant", "content": response.content})
+        msg = response.choices[0].message
 
-        if response.stop_reason != "tool_use":
-            return "".join(b.text for b in response.content if b.type == "text"), history
-
-        results = []
-        for block in response.content:
-            if block.type != "tool_use":
-                continue
-            print(f"  [searching] {block.input.get('query', '')}")
-            try:
-                out, err = TOOL_FUNCTIONS[block.name](**block.input), False
-            except Exception as e:
-                out, err = f"Error: {e}", True
-            results.append(
+        assistant_entry = {"role": "assistant", "content": msg.content or ""}
+        if msg.tool_calls:
+            assistant_entry["tool_calls"] = [
                 {
-                    "type": "tool_result",
-                    "tool_use_id": block.id,
-                    "content": out,
-                    "is_error": err,
+                    "id": c.id,
+                    "type": "function",
+                    "function": {"name": c.function.name, "arguments": c.function.arguments},
                 }
-            )
-        history.append({"role": "user", "content": results})
+                for c in msg.tool_calls
+            ]
+        history.append(assistant_entry)
+
+        # No tool requested -> the agent is done
+        if not msg.tool_calls:
+            return msg.content or "", history
+
+        for call in msg.tool_calls:
+            try:
+                args = json.loads(call.function.arguments or "{}")
+                print(f"  [tool] {call.function.name}({args})")
+                out = TOOL_FUNCTIONS[call.function.name](**args)
+            except Exception as e:  # let the model see the error and recover
+                out = f"Error: {e}"
+            history.append({"role": "tool", "tool_call_id": call.id, "content": out})
 
     return "I couldn't finish within the step limit. Try a more specific question.", history
 
 
 def main() -> None:
+    if not os.environ.get("LLM_API_KEY"):
+        print("Set LLM_API_KEY (and optionally LLM_BASE_URL / LLM_MODEL). See the top of this file.")
+        return
     print("Indexing documents...")
     ingest()
     if len(sys.argv) > 1 and sys.argv[1] == "ingest":
