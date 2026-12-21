@@ -126,6 +126,26 @@ section[data-testid="stSidebar"] .stApp, section[data-testid="stSidebar"] { back
 [data-testid="stChatInput"] { border-radius: 12px; border: 1px solid var(--line); background: var(--panel); }
 [data-testid="stChatInput"]:focus-within { border-color: #6A6A6A; }
 
+/* Force dark colors on Streamlit's own widgets */
+:root { color-scheme: dark; }
+[data-testid="stBottom"], [data-testid="stBottom"] > div, [data-testid="stBottomBlockContainer"] {
+  background: var(--bg) !important;
+}
+[data-testid="stChatInput"], [data-testid="stChatInput"] > div, [data-testid="stChatInput"] textarea {
+  background: var(--panel) !important; color: var(--text) !important;
+}
+[data-testid="stChatInput"] textarea::placeholder { color: var(--muted) !important; }
+[data-testid="stChatInputSubmitButton"] { color: var(--white) !important; background: transparent !important; }
+[data-testid="stWidgetLabel"], [data-testid="stWidgetLabel"] * { color: var(--text) !important; }
+[data-testid="stFileUploaderDropzoneInstructions"] *, [data-testid="stFileUploaderDropzone"] small {
+  color: var(--muted) !important;
+}
+[data-testid="stSpinner"] * { color: var(--muted) !important; }
+section[data-testid="stSidebar"] * { color: var(--text); }
+section[data-testid="stSidebar"] .doc .meta, section[data-testid="stSidebar"] .side-label,
+section[data-testid="stSidebar"] .side-note { color: var(--muted); }
+.stButton > button p { color: inherit !important; }
+
 @media (max-width: 640px) {
   .hero { padding-top: 2rem; }
 }
@@ -146,10 +166,11 @@ def topbar() -> None:
                 unsafe_allow_html=True)
 
 
-def hero() -> None:
+def hero(title: str = "Chat with your documents",
+         sub: str = "Every answer cites the page it came from.") -> None:
     st.markdown(
-        '<div class="hero"><div class="hero-title">Chat with your documents</div>'
-        '<div class="hero-sub">Every answer cites the page it came from.</div></div>',
+        f'<div class="hero"><div class="hero-title">{title}</div>'
+        f'<div class="hero-sub">{sub}</div></div>',
         unsafe_allow_html=True,
     )
 
@@ -317,27 +338,29 @@ if not docs:
     st.stop()
 
 count = len(docs)
-st.markdown(
-    f'<div class="frame-label">Conversation with {count} document{"s" if count != 1 else ""}</div>',
-    unsafe_allow_html=True,
-)
+plural = "s" if count != 1 else ""
+if st.session_state.display or st.session_state.pending:
+    st.markdown(f'<div class="frame-label">Conversation with {count} document{plural}</div>',
+                unsafe_allow_html=True)
+else:
+    hero("What would you like to know?", f"{count} document{plural} ready to search.")
 
 for role, text in st.session_state.display:
     with st.chat_message(role):
         st.markdown(render_answer(text) if role == "assistant" else html.escape(text),
                     unsafe_allow_html=True)
 
-STARTERS = [
-    "Summarize these documents",
-    "What are the key points?",
-    "List any dates, amounts or deadlines",
-]
+STARTERS = {
+    "Summarize": "Summarize these documents",
+    "Key points": "What are the key points?",
+    "Dates and amounts": "List any dates, amounts or deadlines",
+}
 if not st.session_state.display and not st.session_state.pending:
     cols = st.columns(len(STARTERS))
-    for col, s in zip(cols, STARTERS):
+    for col, (label, prompt) in zip(cols, STARTERS.items()):
         with col:
-            if st.button(s, key=f"starter-{s}", use_container_width=True):
-                st.session_state.pending = s
+            if st.button(label, key=f"starter-{label}", use_container_width=True):
+                st.session_state.pending = prompt
                 st.rerun()
 
 question = st.chat_input("Ask about your documents")
