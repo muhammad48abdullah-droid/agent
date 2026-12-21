@@ -62,7 +62,7 @@ header[data-testid="stHeader"] { background: transparent; }
 /* Hero */
 .hero { text-align: center; padding: 3.4rem 0 1.8rem; }
 .hero-title {
-  font-size: clamp(2.3rem, 6vw, 3.5rem); font-weight: 500; letter-spacing: -0.045em;
+  font-size: clamp(2.3rem, 6vw, 3.5rem); font-weight: 500; letter-spacing: -0.035em;
   line-height: 1.05; color: var(--white); margin: 0 0 1rem;
 }
 .hero-sub { color: var(--muted); font-size: 1.05rem; max-width: 30rem; margin: 0 auto; line-height: 1.55; }
@@ -146,6 +146,14 @@ section[data-testid="stSidebar"] .doc .meta, section[data-testid="stSidebar"] .s
 section[data-testid="stSidebar"] .side-note { color: var(--muted); }
 .stButton > button p { color: inherit !important; }
 
+[data-testid="stFileUploaderDropzone"] button { background: #EDEDED !important; border: none !important; }
+[data-testid="stFileUploaderDropzone"] button, [data-testid="stFileUploaderDropzone"] button * {
+  color: #0A0A0A !important;
+}
+[data-testid="stExpander"] { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+[data-testid="stExpander"] summary, [data-testid="stExpander"] summary * { color: var(--muted) !important; }
+.src p { color: var(--muted); font-size: 0.88rem; line-height: 1.55; margin: 0.45rem 0 1.1rem; }
+
 @media (max-width: 640px) {
   .hero { padding-top: 2rem; }
 }
@@ -198,6 +206,21 @@ def render_answer(text: str) -> str:
     text = text.replace("<", "&lt;")
     text = CITE_GROUP.sub(lambda m: ONE_CITE.sub(_chip, m.group(1)).strip(), text)
     return ONE_CITE.sub(_chip, text)  # citations written without their own parentheses
+
+
+def show_sources(sources: list) -> None:
+    """Let the reader check the exact passages the answer was built from."""
+    if not sources:
+        return
+    with st.expander(f"Sources ({len(sources)} passage{'s' if len(sources) != 1 else ''})"):
+        for h in sources:
+            text = h["text"]
+            snippet = html.escape(text[:420]) + ("..." if len(text) > 420 else "")
+            st.markdown(
+                f'<div class="src"><span class="cite"><span class="f">{html.escape(h["source"])}</span>'
+                f'<span class="p">p.{h["page"]}</span></span><p>{snippet}</p></div>',
+                unsafe_allow_html=True,
+            )
 
 
 def friendly_error(e: Exception) -> str:
@@ -345,10 +368,11 @@ if st.session_state.display or st.session_state.pending:
 else:
     hero("What would you like to know?", f"{count} document{plural} ready to search.")
 
-for role, text in st.session_state.display:
+for role, text, sources in st.session_state.display:
     with st.chat_message(role):
         st.markdown(render_answer(text) if role == "assistant" else html.escape(text),
                     unsafe_allow_html=True)
+        show_sources(sources)
 
 STARTERS = {
     "Summarize": "Summarize these documents",
@@ -368,17 +392,20 @@ if not question and st.session_state.pending:
     question, st.session_state.pending = st.session_state.pending, None
 
 if question:
-    st.session_state.display.append(("user", question))
+    st.session_state.display.append(("user", question, []))
     with st.chat_message("user"):
         st.markdown(html.escape(question), unsafe_allow_html=True)
 
     with st.chat_message("assistant"):
         with st.spinner("Searching your documents"):
             history_len = len(st.session_state.history)
+            sources = []
             try:
                 answer, st.session_state.history = rag_agent.ask(question, st.session_state.history)
+                sources = list(rag_agent.last_hits)
             except Exception as e:
                 del st.session_state.history[history_len:]  # drop the half-finished turn
                 answer = friendly_error(e)
         st.markdown(render_answer(answer), unsafe_allow_html=True)
-    st.session_state.display.append(("assistant", answer))
+        show_sources(sources)
+    st.session_state.display.append(("assistant", answer, sources))
