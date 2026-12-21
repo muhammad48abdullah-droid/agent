@@ -20,104 +20,136 @@ import re
 
 import streamlit as st
 
-st.set_page_config(page_title="Pagewise", page_icon="📖", layout="centered")
+st.set_page_config(page_title="Pagewise", page_icon="📄", layout="centered")
 
 # --------------------------------------------------------------------------
-# Look and feel
+# Look and feel: a dark, editor-style interface on a dotted canvas
 # --------------------------------------------------------------------------
 
 CSS = """
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;1,6..72,400&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&display=swap');
 
 :root {
-  --ink: #14213D;
-  --muted: #5B6B8C;
-  --paper: #F7F8FA;
-  --panel: #EEF1F6;
-  --rule: #D9DEE8;
-  --mark: #FFE66D;
+  --bg: #0A0A0A;
+  --panel: #111111;
+  --raised: #161616;
+  --line: #2A2A2A;
+  --line-soft: #1E1E1E;
+  --text: #EDEDED;
+  --muted: #8A8A8A;
+  --white: #FAFAFA;
 }
 
+.stApp {
+  background-color: var(--bg);
+  background-image: radial-gradient(#1D1D1D 1px, transparent 1px);
+  background-size: 22px 22px;
+}
 .stApp, .stMarkdown, .stButton button, label, input, textarea {
-  font-family: 'Instrument Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
-  color: var(--ink);
+  font-family: 'Geist', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  color: var(--text);
 }
 
 #MainMenu, footer { visibility: hidden; }
 header[data-testid="stHeader"] { background: transparent; }
-.block-container { max-width: 760px; padding-top: 2.4rem; padding-bottom: 7rem; }
+.block-container { max-width: 760px; padding-top: 1.6rem; padding-bottom: 7rem; }
 
-/* Header */
-.brand {
-  font-family: 'Newsreader', Georgia, serif;
-  font-size: 2.6rem; font-weight: 500; letter-spacing: -0.02em; line-height: 1.05;
-  margin: 0; color: var(--ink);
+/* Top bar */
+.topbar { display: flex; align-items: center; gap: 0.6rem; margin-bottom: 0.4rem; }
+.topbar .name { font-weight: 600; font-size: 1rem; letter-spacing: -0.01em; color: var(--white); }
+
+/* Hero */
+.hero { text-align: center; padding: 3.4rem 0 1.8rem; }
+.hero-title {
+  font-size: clamp(2.3rem, 6vw, 3.5rem); font-weight: 500; letter-spacing: -0.045em;
+  line-height: 1.05; color: var(--white); margin: 0 0 1rem;
 }
-.tagline { color: var(--muted); margin: 0.45rem 0 1.8rem; font-size: 1.02rem; max-width: 34rem; }
+.hero-sub { color: var(--muted); font-size: 1.05rem; max-width: 30rem; margin: 0 auto; line-height: 1.55; }
+
+/* Frame label, like the names above frames on a design canvas */
+.frame-label { color: var(--muted); font-size: 0.82rem; margin: 1.6rem 0 0.6rem; }
 
 /* Chat */
 [data-testid^="stChatMessageAvatar"] { display: none; }
 [data-testid="stChatMessage"] { background: transparent; padding: 0.35rem 0; gap: 0; }
 [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) {
-  background: var(--panel); border-radius: 12px; padding: 0.8rem 1rem; margin: 1.2rem 0 0.3rem;
+  background: var(--raised); border: 1px solid var(--line); border-radius: 12px;
+  padding: 0.8rem 1rem; margin: 1.2rem 0 0.4rem;
 }
-[data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarAssistant"]) [data-testid="stMarkdownContainer"] {
-  font-family: 'Newsreader', Georgia, serif; font-size: 1.14rem; line-height: 1.7;
-}
+[data-testid="stChatMessage"] [data-testid="stMarkdownContainer"] { line-height: 1.7; }
 
-/* Page citations: the one memorable element */
+/* Page citations: monochrome tag with an inverted page number */
 .cite {
   display: inline-flex; align-items: stretch; border-radius: 6px; overflow: hidden;
-  font-family: 'Instrument Sans', system-ui, sans-serif; font-size: 0.76rem; font-weight: 500;
-  line-height: 1; vertical-align: 0.08em; margin: 0 0.12rem;
-  box-shadow: 0 0 0 1px rgba(20, 33, 61, 0.14);
+  font-size: 0.75rem; font-weight: 500; line-height: 1; vertical-align: 0.1em;
+  margin: 0 0.15rem; border: 1px solid #343434; background: #171717;
 }
-.cite .f { background: var(--mark); padding: 0.3rem 0.45rem; }
-.cite .p { background: var(--ink); color: #fff; padding: 0.3rem 0.45rem; }
+.cite .f { padding: 0.3rem 0.5rem; color: var(--text); }
+.cite .p { padding: 0.3rem 0.5rem; background: var(--white); color: #0A0A0A; font-weight: 600; }
 
-/* Sidebar library */
-section[data-testid="stSidebar"] { background: var(--panel); border-right: 1px solid var(--rule); }
-.side-title { font-weight: 600; font-size: 1.05rem; margin: 0.2rem 0 0.7rem; }
+/* Sidebar */
+section[data-testid="stSidebar"] { background: #0D0D0D; border-right: 1px solid var(--line-soft); }
+section[data-testid="stSidebar"] .stApp, section[data-testid="stSidebar"] { background-image: none; }
+.side-title { font-weight: 600; font-size: 0.95rem; margin: 0.2rem 0 0.8rem; color: var(--white); }
+.side-label { color: var(--muted); font-size: 0.8rem; margin: 1rem 0 0.5rem; }
 .doc {
-  display: flex; gap: 0.65rem; align-items: center; padding: 0.55rem 0.7rem;
-  background: #fff; border: 1px solid var(--rule); border-radius: 10px; margin-bottom: 0.45rem;
+  display: flex; gap: 0.65rem; align-items: center; padding: 0.55rem 0.65rem;
+  border: 1px solid var(--line-soft); border-radius: 10px; margin-bottom: 0.4rem; background: var(--panel);
 }
-.doc .ext { font-size: 0.72rem; font-weight: 600; background: var(--mark); border-radius: 4px; padding: 0.18rem 0.38rem; }
+.doc .ext {
+  font-size: 0.7rem; font-weight: 600; border: 1px solid #3A3A3A; color: var(--white);
+  border-radius: 5px; padding: 0.15rem 0.35rem;
+}
 .doc .info { min-width: 0; }
-.doc .name { font-size: 0.9rem; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.doc .meta { font-size: 0.78rem; color: var(--muted); }
+.doc .name { font-size: 0.88rem; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+.doc .meta { font-size: 0.76rem; color: var(--muted); }
 .side-note { color: var(--muted); font-size: 0.88rem; }
 
+[data-testid="stFileUploaderDropzone"] { background: var(--panel); border: 1px dashed #333; border-radius: 10px; }
+
 /* Empty state */
-.empty { border: 1px dashed #B7C0D3; border-radius: 14px; padding: 1.6rem 1.5rem; background: #fff; }
-.empty .t { font-family: 'Newsreader', Georgia, serif; font-size: 1.45rem; font-weight: 500; margin: 0 0 0.4rem; }
-.empty p { color: var(--muted); margin: 0; }
+.empty {
+  border: 1px dashed #333; border-radius: 14px; padding: 1.5rem; text-align: center;
+  background: rgba(17, 17, 17, 0.8);
+}
+.empty .t { font-size: 1.1rem; font-weight: 500; color: var(--white); margin-bottom: 0.35rem; }
+.empty p { color: var(--muted); margin: 0; line-height: 1.55; }
 
 /* Controls */
 .stButton > button {
-  border-radius: 10px; border: 1px solid var(--rule); background: #fff; color: var(--ink);
-  font-weight: 500; text-align: left; transition: border-color 0.15s;
+  border-radius: 8px; border: 1px solid var(--line); background: var(--raised); color: var(--text);
+  font-weight: 500; transition: border-color 0.15s;
 }
-.stButton > button:hover { border-color: var(--ink); background: #fff; color: var(--ink); }
-.stButton > button:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
-[data-testid="stChatInput"] { border-radius: 14px; border: 1px solid var(--rule); background: #fff; }
-[data-testid="stChatInput"]:focus-within { border-color: var(--ink); }
+.stButton > button:hover { border-color: #5A5A5A; background: var(--raised); color: var(--white); }
+.stButton > button:focus-visible { outline: 2px solid var(--white); outline-offset: 2px; }
+[data-testid="stChatInput"] { border-radius: 12px; border: 1px solid var(--line); background: var(--panel); }
+[data-testid="stChatInput"]:focus-within { border-color: #6A6A6A; }
 
 @media (max-width: 640px) {
-  .brand { font-size: 2.1rem; }
-  .block-container { padding-top: 1.4rem; }
+  .hero { padding-top: 2rem; }
 }
 </style>
 """
 st.markdown(CSS, unsafe_allow_html=True)
 
+LOGO = (
+    '<svg width="22" height="22" viewBox="0 0 22 22" fill="none" aria-hidden="true">'
+    '<rect x="1" y="1" width="20" height="20" rx="6" stroke="#EDEDED" stroke-width="1.5"/>'
+    '<path d="M7 7.5h8M7 11h8M7 14.5h5" stroke="#EDEDED" stroke-width="1.5" stroke-linecap="round"/>'
+    "</svg>"
+)
 
-def header() -> None:
+
+def topbar() -> None:
+    st.markdown(f'<div class="topbar">{LOGO}<span class="name">Pagewise</span></div>',
+                unsafe_allow_html=True)
+
+
+def hero() -> None:
     st.markdown(
-        '<div class="brand">Pagewise</div>'
-        '<p class="tagline">Ask a question about your documents. '
-        "Every answer points to the page it came from.</p>",
+        '<div class="hero"><div class="hero-title">Chat with your documents</div>'
+        '<div class="hero-sub">Every answer cites the page it came from.</div></div>',
         unsafe_allow_html=True,
     )
 
@@ -141,7 +173,7 @@ def _chip(m: "re.Match") -> str:
 
 
 def render_answer(text: str) -> str:
-    """Escape HTML, then turn '(file.pdf, p.4)' into a highlighted citation chip."""
+    """Escape HTML, then turn '(file.pdf, p.4)' into a citation tag."""
     text = text.replace("<", "&lt;")
     text = CITE_GROUP.sub(lambda m: ONE_CITE.sub(_chip, m.group(1)).strip(), text)
     return ONE_CITE.sub(_chip, text)  # citations written without their own parentheses
@@ -174,7 +206,8 @@ def get_secret(name: str):
 
 password = get_secret("APP_PASSWORD")
 if password and not st.session_state.get("unlocked"):
-    header()
+    topbar()
+    hero()
     code = st.text_input("Access code", type="password")
     if code:
         if hmac.compare_digest(code, str(password)):
@@ -192,7 +225,8 @@ api_key = get_secret("LLM_API_KEY")
 if not api_key:
     api_key = st.sidebar.text_input("API key", type="password", help="A free Groq or Gemini key works.")
 if not api_key:
-    header()
+    topbar()
+    hero()
     st.markdown(
         '<div class="empty"><div class="t">Add an API key to begin</div>'
         "<p>Paste a free Groq or Gemini key in the sidebar. "
@@ -246,6 +280,7 @@ with st.sidebar:
             rag_agent.ingest()
 
     docs = library()
+    st.markdown('<div class="side-label">Documents</div>', unsafe_allow_html=True)
     if docs:
         rows = ""
         for name, pages in sorted(docs.items()):
@@ -269,16 +304,23 @@ with st.sidebar:
 # Main
 # --------------------------------------------------------------------------
 
-header()
+topbar()
 
 if not docs:
+    hero()
     st.markdown(
         '<div class="empty"><div class="t">Add a document to start</div>'
         "<p>Upload a PDF, text or Markdown file in the sidebar. "
-        "Answers use only what is in your files, and each one cites its page.</p></div>",
+        "Answers use only what is in your files.</p></div>",
         unsafe_allow_html=True,
     )
     st.stop()
+
+count = len(docs)
+st.markdown(
+    f'<div class="frame-label">Conversation with {count} document{"s" if count != 1 else ""}</div>',
+    unsafe_allow_html=True,
+)
 
 for role, text in st.session_state.display:
     with st.chat_message(role):
@@ -291,12 +333,12 @@ STARTERS = [
     "List any dates, amounts or deadlines",
 ]
 if not st.session_state.display and not st.session_state.pending:
-    st.markdown('<div class="side-note" style="margin-bottom:0.5rem">Try asking</div>',
-                unsafe_allow_html=True)
-    for s in STARTERS:
-        if st.button(s, key=f"starter-{s}", use_container_width=True):
-            st.session_state.pending = s
-            st.rerun()
+    cols = st.columns(len(STARTERS))
+    for col, s in zip(cols, STARTERS):
+        with col:
+            if st.button(s, key=f"starter-{s}", use_container_width=True):
+                st.session_state.pending = s
+                st.rerun()
 
 question = st.chat_input("Ask about your documents")
 if not question and st.session_state.pending:
