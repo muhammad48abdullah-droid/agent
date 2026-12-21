@@ -1,0 +1,19 @@
+# Secrets
+.env
+*.key
+
+# Local data created by the agents
+chroma_db/
+docs/
+notes/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/
