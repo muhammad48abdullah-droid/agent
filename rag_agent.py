@@ -2,9 +2,9 @@
 Chat with your documents: a RAG agent with citations. Works with FREE LLM providers.
 
 Setup:
-    pip install openai chromadb pypdf
+    pip install openai pypdf
 
-Pick ONE provider and set three environment variables:
+Pick ONE provider and set the environment variables:
 
   Groq (free tier, fast)  ->  key from https://console.groq.com
       LLM_API_KEY=your-groq-key
@@ -30,41 +30,108 @@ Usage:
        python rag_agent.py ingest     (only index, no chat)
 
 How it works:
-    INGEST: file -> pages -> overlapping chunks -> local embeddings -> ChromaDB (on disk)
-    CHAT:   question -> agent calls search_documents as needed -> retrieved chunks
-            -> answer with (file, page) citations
+    INGEST: file -> pages -> overlapping chunks -> saved to index.json
+    CHAT:   question -> agent calls search_documents (BM25 keyword ranking) as needed
+            -> retrieved chunks -> answer with (file, page) citations
 
-Embeddings run locally through Chroma's default model, so only the answering step
-uses an LLM provider.
+Retrieval is BM25 keyword search implemented in pure Python: no embedding model,
+no downloads, no vector database. The agent is told to search with specific keywords
+and to retry with synonyms, which makes up for the lack of semantic matching.
 """
 
 import hashlib
 import json
+import math
 import os
+import re
 import sys
+from collections import Counter
 from pathlib import Path
 
-import chromadb
 from openai import OpenAI
 from pypdf import PdfReader
 
 MODEL = os.environ.get("LLM_MODEL", "llama-3.3-70b-versatile")
 BASE_URL = os.environ.get("LLM_BASE_URL", "https://api.groq.com/openai/v1")
 DOCS_DIR = Path("docs")
-DB_DIR = "chroma_db"
+INDEX_FILE = Path("index.json")
 CHUNK_SIZE = 1000      # characters per chunk
 CHUNK_OVERLAP = 150    # shared characters between neighbouring chunks
 TOP_K = 5              # chunks returned per search
 MAX_STEPS = 8
 
 client = OpenAI(base_url=BASE_URL, api_key=os.environ.get("LLM_API_KEY") or "missing")
-chroma = chromadb.PersistentClient(path=DB_DIR)
-collection = chroma.get_or_create_collection(
-    "documents", metadata={"hnsw:space": "cosine"}
-)
 
 # --------------------------------------------------------------------------
-# 1. INGESTION
+# 1. SEARCH INDEX (BM25, pure Python)
+# --------------------------------------------------------------------------
+
+STOPWORDS = set(
+    "a an and are as at be been but by can did do does for from had has have how i if in "
+    "into is it its of on or so such than that the their then there these they this to "
+    "was we were what when where which who why will with you your about".split()
+)
+
+
+def tokenize(text: str) -> list[str]:
+    return [t for t in re.findall(r"\w+", text.lower()) if t not in STOPWORDS and len(t) > 1]
+
+
+class Index:
+    """Stores chunks on disk and ranks them with BM25."""
+
+    K1, B = 1.5, 0.75
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.chunks: list[dict] = []
+        if path.exists():
+            try:
+                self.chunks = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                self.chunks = []
+        self._build()
+
+    def _build(self) -> None:
+        self.tokens = [tokenize(c["text"]) for c in self.chunks]
+        self.tf = [Counter(t) for t in self.tokens]
+        self.lengths = [len(t) for t in self.tokens]
+        self.avg_len = (sum(self.lengths) / len(self.lengths)) if self.lengths else 0.0
+        df: Counter = Counter()
+        for counts in self.tf:
+            df.update(counts.keys())
+        n = len(self.chunks)
+        self.idf = {t: math.log(1 + (n - d + 0.5) / (d + 0.5)) for t, d in df.items()}
+
+    def has_file(self, file_hash: str) -> bool:
+        return any(c["file_hash"] == file_hash for c in self.chunks)
+
+    def add(self, new_chunks: list[dict]) -> None:
+        self.chunks.extend(new_chunks)
+        self.path.write_text(json.dumps(self.chunks), encoding="utf-8")
+        self._build()
+
+    def search(self, query: str, k: int = TOP_K) -> list[dict]:
+        q_terms = tokenize(query)
+        scored = []
+        for i, counts in enumerate(self.tf):
+            score = 0.0
+            for t in q_terms:
+                f = counts.get(t, 0)
+                if not f:
+                    continue
+                norm = f + self.K1 * (1 - self.B + self.B * self.lengths[i] / self.avg_len)
+                score += self.idf.get(t, 0.0) * f * (self.K1 + 1) / norm
+            if score > 0:
+                scored.append((score, i))
+        scored.sort(reverse=True)
+        return [self.chunks[i] for _, i in scored[:k]]
+
+
+index = Index(INDEX_FILE)
+
+# --------------------------------------------------------------------------
+# 2. INGESTION
 # --------------------------------------------------------------------------
 
 
@@ -104,46 +171,41 @@ def ingest() -> None:
 
     for path in files:
         h = file_hash(path)
-        if collection.get(where={"file_hash": h}, limit=1)["ids"]:
+        if index.has_file(h):
             print(f"  skip (already indexed): {path.name}")
             continue
 
-        ids, docs, metas = [], [], []
+        new_chunks = []
         for page_num, text in load_pages(path):
-            for i, chunk in enumerate(chunk_text(text)):
-                ids.append(f"{h}-{page_num}-{i}")
-                docs.append(chunk)
-                metas.append({"source": path.name, "page": page_num, "file_hash": h})
+            for chunk in chunk_text(text):
+                new_chunks.append(
+                    {"source": path.name, "page": page_num, "file_hash": h, "text": chunk}
+                )
 
-        if not docs:
+        if not new_chunks:
             print(f"  warning: no text extracted from {path.name} (scanned PDF?)")
             continue
 
-        for s in range(0, len(docs), 100):  # add in batches
-            collection.add(
-                ids=ids[s:s + 100], documents=docs[s:s + 100], metadatas=metas[s:s + 100]
-            )
-        print(f"  indexed: {path.name} ({len(docs)} chunks)")
+        index.add(new_chunks)
+        print(f"  indexed: {path.name} ({len(new_chunks)} chunks)")
 
 
 # --------------------------------------------------------------------------
-# 2. TOOLS
+# 3. TOOLS
 # --------------------------------------------------------------------------
 
 
 def search_documents(query: str) -> str:
-    if collection.count() == 0:
+    if not index.chunks:
         return "The document library is empty."
-    res = collection.query(query_texts=[query], n_results=TOP_K)
-    parts = []
-    for doc, meta in zip(res["documents"][0], res["metadatas"][0]):
-        parts.append(f"[{meta['source']}, p.{meta['page']}]\n{doc}")
-    return "\n\n---\n\n".join(parts)
+    hits = index.search(query)
+    if not hits:
+        return "No matching passages. Try different keywords or synonyms."
+    return "\n\n---\n\n".join(f"[{h['source']}, p.{h['page']}]\n{h['text']}" for h in hits)
 
 
 def list_documents() -> str:
-    metas = collection.get(include=["metadatas"])["metadatas"]
-    names = sorted({m["source"] for m in metas})
+    names = sorted({c["source"] for c in index.chunks})
     return "\n".join(names) if names else "No documents indexed."
 
 
@@ -155,13 +217,17 @@ TOOLS = [
         "function": {
             "name": "search_documents",
             "description": (
-                "Semantic search over the user's uploaded documents. Returns the most "
-                "relevant passages with file name and page number. Call it several "
-                "times with different queries if the first search is not enough."
+                "Keyword search over the user's uploaded documents. Returns the best "
+                "matching passages with file name and page number. Use specific keywords "
+                "(names, terms, numbers), not full sentences. If nothing useful comes "
+                "back, retry with synonyms or related terms, and search several times "
+                "for broad questions."
             ),
             "parameters": {
                 "type": "object",
-                "properties": {"query": {"type": "string", "description": "What to look for"}},
+                "properties": {
+                    "query": {"type": "string", "description": "Keywords to look for"}
+                },
                 "required": ["query"],
             },
         },
@@ -178,13 +244,14 @@ TOOLS = [
 
 SYSTEM_PROMPT = """You are a document Q&A assistant.
 - Answer ONLY from passages returned by your tools. Search before answering.
+- Search with short, specific keywords. If results are poor, retry with synonyms or related terms.
 - Cite every claim like (report.pdf, p.4).
-- If the documents do not contain the answer, say so plainly. Never guess or use outside knowledge.
+- If the documents do not contain the answer after a couple of searches, say so plainly. Never guess or use outside knowledge.
 - For broad or multi-part questions, search more than once with different queries.
 - Keep answers clear and concise."""
 
 # --------------------------------------------------------------------------
-# 3. AGENT LOOP
+# 4. AGENT LOOP
 # --------------------------------------------------------------------------
 
 
