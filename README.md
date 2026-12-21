@@ -2,7 +2,7 @@
 
 Ask questions about your own documents and get answers that point to the page they came from.
 
-**Live demo:** https://YOUR-APP-NAME.streamlit.app
+**Live demo:** https:https://esm999jryysrjw3appbcqtr.streamlit.app/
 
 <!-- Add a screenshot here: ![Pagewise screenshot](screenshot.png) -->
 
@@ -10,7 +10,8 @@ Upload PDFs, text or Markdown files, then chat with them. The agent searches you
 
 ## Features
 
-- **Cited answers.** Each citation is shown as a highlighted file and page tag.
+- **Cited answers.** Each citation is shown as a file and page tag, and a Sources panel under every answer shows the exact passages it was built from.
+- **Streaming responses.** Answers appear as they are written, with a note about what the agent is searching for.
 - **Agentic retrieval.** The model decides what to search for, and searches again with different keywords when the first try falls short.
 - **Free to run.** Works with free tiers of Groq and Google Gemini, or fully offline with Ollama.
 - **No heavy dependencies.** Retrieval is BM25 keyword search in pure Python. There is no embedding model to download and no vector database.
@@ -28,6 +29,8 @@ PDF / TXT / MD  split into pages and    question -> agent calls search_documents
 1. **Index:** each file is split into pages, then into 1,000-character chunks that overlap by 150 characters, and saved to `index.json`.
 2. **Search tool:** the agent calls `search_documents` with keywords. Chunks are ranked with BM25.
 3. **Agent loop:** the model can search several times, then answers from the retrieved passages only.
+
+Retrieval details: chunks are built from whole sentences, words are lightly stemmed so `deliveries` matches `delivery`, and chunks that contain the query's word pairs together get a ranking bonus.
 
 ## Run it locally
 
@@ -80,7 +83,7 @@ Uploaded files and the index are stored on temporary disk, so they reset when th
 |---|---|
 | `app.py` | Streamlit web interface |
 | `rag_agent.py` | Indexing, BM25 search, and the agent loop |
-| `.streamlit/config.toml` | Light theme and colors |
+| `.streamlit/config.toml` | Dark theme and colors |
 | `agent.py` | Minimal standalone agent example. It uses the Anthropic API, which is paid. |
 | `n8n-ai-agent.json` | No-code n8n agent workflow. Import it through *Import from file* in n8n. |
 
