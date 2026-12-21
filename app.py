@@ -5,8 +5,10 @@ Run locally:
     pip install -r requirements.txt
     streamlit run app.py
 
-Deploy free: Streamlit Community Cloud -> add ANTHROPIC_API_KEY under
-App settings -> Secrets:   ANTHROPIC_API_KEY = "your-key"
+Deploy free: Streamlit Community Cloud -> App settings -> Secrets:
+    LLM_API_KEY = "your-key"
+    LLM_BASE_URL = "https://api.groq.com/openai/v1"
+    LLM_MODEL = "llama-3.3-70b-versatile"
 """
 
 import os
@@ -16,21 +18,21 @@ import streamlit as st
 st.set_page_config(page_title="Chat with your documents", page_icon="📄", layout="centered")
 
 # ---- API key: env var, Streamlit secrets, or typed in the sidebar ----------
-api_key = os.environ.get("ANTHROPIC_API_KEY")
+api_key = os.environ.get("LLM_API_KEY")
 if not api_key:
     try:
-        api_key = st.secrets["ANTHROPIC_API_KEY"]
+        api_key = st.secrets["LLM_API_KEY"]
     except Exception:
         api_key = None
 if not api_key:
-    api_key = st.sidebar.text_input("Anthropic API key", type="password")
+    api_key = st.sidebar.text_input("LLM API key (e.g. free Groq or Gemini key)", type="password")
 if not api_key:
     st.title("📄 Chat with your documents")
-    st.info("Enter your Anthropic API key in the sidebar to start.")
+    st.info("Enter a free LLM API key (Groq or Gemini) in the sidebar to start.")
     st.stop()
-os.environ["ANTHROPIC_API_KEY"] = api_key
+os.environ["LLM_API_KEY"] = api_key
 
-# Import after the key is set, because rag_agent creates the API client on import
+# Import after the key is set, because rag_agent creates the API client on import (it also reads LLM_BASE_URL / LLM_MODEL)
 import rag_agent  # noqa: E402
 
 # ---- Session state ----------------------------------------------------------
