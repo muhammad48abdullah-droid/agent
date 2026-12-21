@@ -154,6 +154,10 @@ section[data-testid="stSidebar"] .side-note { color: var(--muted); }
 [data-testid="stExpander"] summary, [data-testid="stExpander"] summary * { color: var(--muted) !important; }
 .src p { color: var(--muted); font-size: 0.88rem; line-height: 1.55; margin: 0.45rem 0 1.1rem; }
 
+[data-baseweb="select"] > div { background: var(--panel) !important; border-color: var(--line) !important; }
+[data-baseweb="select"] * { color: var(--text) !important; }
+[data-baseweb="popover"] * { background-color: var(--panel); color: var(--text); }
+
 @media (max-width: 640px) {
   .hero { padding-top: 2rem; }
 }
@@ -244,6 +248,48 @@ def get_secret(name: str):
         return None
 
 
+def stream_answer(question: str) -> tuple[str, list]:
+    """Show the answer as it is written. Falls back to a normal request if streaming fails."""
+    history = st.session_state.history
+    start_len = len(history)
+    box, note = st.empty(), st.empty()
+    answer = ""
+    note.markdown('<div class="side-note">Searching your documents</div>', unsafe_allow_html=True)
+    try:
+        for kind, payload in rag_agent.ask_stream(question, history):
+            if kind == "text":
+                answer += payload
+                note.empty()
+                box.markdown(render_answer(answer) + " ▌", unsafe_allow_html=True)
+            elif kind == "reset":
+                answer = ""
+                box.empty()
+            elif kind == "status":
+                note.markdown(f'<div class="side-note">{html.escape(payload)}</div>',
+                              unsafe_allow_html=True)
+        note.empty()
+        box.markdown(render_answer(answer), unsafe_allow_html=True)
+        return answer, list(rag_agent.last_hits)
+    except Exception as e:
+        del history[start_len:]  # drop the half-finished turn
+        note.empty()
+        box.empty()
+        # Some providers can't stream with tools: retry once without streaming,
+        # unless the error is about the key, the model or the rate limit.
+        if not answer and not any(code in str(e) for code in ("429", "401", "403", "404")):
+            try:
+                with st.spinner("Searching your documents"):
+                    text, _ = rag_agent.ask(question, history)
+                box.markdown(render_answer(text), unsafe_allow_html=True)
+                return text, list(rag_agent.last_hits)
+            except Exception as e2:
+                del history[start_len:]
+                e = e2
+        message = friendly_error(e)
+        box.markdown(render_answer(message), unsafe_allow_html=True)
+        return message, []
+
+
 # --------------------------------------------------------------------------
 # Optional access code
 # --------------------------------------------------------------------------
@@ -313,6 +359,7 @@ with st.sidebar:
         accept_multiple_files=True,
     )
 
+    st.session_state.indexed_uploads &= {(u.name, u.size) for u in uploads}
     new_files = [u for u in uploads if (u.name, u.size) not in st.session_state.indexed_uploads]
     if new_files:
         rag_agent.DOCS_DIR.mkdir(exist_ok=True)
@@ -336,6 +383,12 @@ with st.sidebar:
                 f'<div class="meta">{meta}</div></div></div>'
             )
         st.markdown(rows, unsafe_allow_html=True)
+        with st.expander("Remove a document"):
+            target = st.selectbox("Document to remove", sorted(docs), label_visibility="collapsed")
+            if st.button("Remove", key="remove-doc"):
+                rag_agent.remove_document(target)
+                st.rerun()
+            st.caption("To add the same file again, clear it from the upload box first.")
     else:
         st.markdown('<div class="side-note">No documents yet.</div>', unsafe_allow_html=True)
 
@@ -397,15 +450,6 @@ if question:
         st.markdown(html.escape(question), unsafe_allow_html=True)
 
     with st.chat_message("assistant"):
-        with st.spinner("Searching your documents"):
-            history_len = len(st.session_state.history)
-            sources = []
-            try:
-                answer, st.session_state.history = rag_agent.ask(question, st.session_state.history)
-                sources = list(rag_agent.last_hits)
-            except Exception as e:
-                del st.session_state.history[history_len:]  # drop the half-finished turn
-                answer = friendly_error(e)
-        st.markdown(render_answer(answer), unsafe_allow_html=True)
+        answer, sources = stream_answer(question)
         show_sources(sources)
     st.session_state.display.append(("assistant", answer, sources))
