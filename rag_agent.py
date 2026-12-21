@@ -129,6 +129,7 @@ class Index:
 
 
 index = Index(INDEX_FILE)
+last_hits: list[dict] = []  # passages retrieved for the most recent question
 
 # --------------------------------------------------------------------------
 # 2. INGESTION
@@ -199,6 +200,7 @@ def search_documents(query: str) -> str:
     if not index.chunks:
         return "The document library is empty."
     hits = index.search(query)
+    last_hits.extend(h for h in hits if h not in last_hits)
     if not hits:
         return "No matching passages. Try different keywords or synonyms."
     return "\n\n---\n\n".join(f"[{h['source']}, p.{h['page']}]\n{h['text']}" for h in hits)
@@ -256,6 +258,7 @@ SYSTEM_PROMPT = """You are a document Q&A assistant.
 
 
 def ask(question: str, history: list) -> tuple[str, list]:
+    last_hits.clear()
     history.append({"role": "user", "content": question})
 
     for _ in range(MAX_STEPS):
