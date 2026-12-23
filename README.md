@@ -1,18 +1,20 @@
 # Pagewise
 
-Ask questions about your own documents and get answers that point to the page they came from.
+A research and study agent for your own documents. It plans multi-step jobs, uses tools, takes actions like saving notes, and cites the page behind every claim.
 
-**Live demo:** https:https://esm999jryysrjw3appbcqtr.streamlit.app/
+**Live demo:** https://esm999jryysrjw3appbcqtr.streamlit.app/
 
 <!-- Add a screenshot here: ![Pagewise screenshot](screenshot.png) -->
 
-Upload PDFs, text or Markdown files, then chat with them. The agent searches your files, answers only from what it finds, and cites every claim as `(file.pdf, p.4)`. If the answer isn't in your documents, it says so instead of guessing.
+Upload PDFs, text or Markdown files, then ask for what you need: answers, summaries, quizzes, comparisons, or a revision plan. The agent decides which tools to use and in what order, and cites document facts as `(file.pdf, p.4)`. If the answer isn't in your documents, it says so instead of guessing.
 
 ## Features
 
 - **Cited answers.** Each citation is shown as a file and page tag, and a Sources panel under every answer shows the exact passages it was built from.
 - **Streaming responses.** Answers appear as they are written, with a note about what the agent is searching for.
-- **Agentic retrieval.** The model decides what to search for, and searches again with different keywords when the first try falls short.
+- **A real tool-using agent.** It plans, then chains tools: it searches, reads whole pages, calculates, looks up background, and saves notes. An **Agent steps** panel under each answer shows exactly what it did.
+- **Citation check.** If an answer cites a page the agent never read, the app flags it as unverified.
+- **Saved notes.** Quizzes, summaries and plans the agent saves appear in the sidebar and can be downloaded.
 - **Free to run.** Works with free tiers of Groq and Google Gemini, or fully offline with Ollama.
 - **No heavy dependencies.** Retrieval is BM25 keyword search in pure Python. There is no embedding model to download and no vector database.
 - **Simple web interface** built with Streamlit, with an optional access code for public demos.
@@ -20,15 +22,21 @@ Upload PDFs, text or Markdown files, then chat with them. The agent searches you
 ## How it works
 
 ```
-Upload          Index                   Ask
-PDF / TXT / MD  split into pages and    question -> agent calls search_documents
-                overlapping chunks      (BM25) -> reads passages -> answers
-                -> index.json           with (file, page) citations
+Upload          Index                    Ask
+PDF / TXT / MD  split into pages and     request -> agent plans -> calls tools in a loop
+                chunks -> index.json     (search, read, calculate, save) -> cited answer
 ```
 
-1. **Index:** each file is split into pages, then into 1,000-character chunks that overlap by 150 characters, and saved to `index.json`.
-2. **Search tool:** the agent calls `search_documents` with keywords. Chunks are ranked with BM25.
-3. **Agent loop:** the model can search several times, then answers from the retrieved passages only.
+The agent loop sends your request and the tool descriptions to the model. The model chooses a tool, the app runs it and returns the result, and this repeats (up to 12 steps) until the model has enough to answer.
+
+| Tool | What the agent uses it for |
+|---|---|
+| `list_documents` | See which files are available and how many pages each has |
+| `search_documents` | Find relevant passages with BM25 keyword search |
+| `read_page` | Read one full page when snippets aren't enough |
+| `calculator` | Safe arithmetic, with no `eval` |
+| `wikipedia_lookup` | Background the documents don't cover, always labelled as Wikipedia |
+| `save_note` | Save a summary, quiz or plan for you to download |
 
 Retrieval details: chunks are built from whole sentences, words are lightly stemmed so `deliveries` matches `delivery`, and chunks that contain the query's word pairs together get a ranking bonus.
 
@@ -91,7 +99,9 @@ Uploaded files and the index are stored on temporary disk, so they reset when th
 
 - Keyword search matches words, not meaning. A question that uses different wording from the document may need a rephrase. The agent retries with synonyms, which covers most cases.
 - Scanned PDFs (images of text) are not supported without OCR.
-- Free API tiers have rate limits. Long questions that trigger several searches can hit them.
+- Free API tiers have rate limits. Multi-step tasks such as quizzes and plans make several model calls, so they can hit them. Wait a minute and retry.
+- The document library and saved notes are stored on the app's disk and shared by every visitor. For a public demo, use `APP_PASSWORD`, or run your own copy for private documents.
+- `wikipedia_lookup` needs internet access from wherever the app runs.
 
 ## Roadmap
 
