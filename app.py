@@ -20,7 +20,8 @@ import re
 
 import streamlit as st
 
-st.set_page_config(page_title="Pagewise", page_icon="📄", layout="centered")
+st.set_page_config(page_title="Pagewise", page_icon="📄", layout="centered",
+                   initial_sidebar_state="expanded")
 
 # --------------------------------------------------------------------------
 # Look and feel: a dark, editor-style interface on a dotted canvas
@@ -181,8 +182,8 @@ def topbar() -> None:
                 unsafe_allow_html=True)
 
 
-def hero(title: str = "Chat with your documents",
-         sub: str = "Every answer cites the page it came from.") -> None:
+def hero(title: str = "Work with your documents",
+         sub: str = "An agent that searches, reads, quizzes you, and cites the page.") -> None:
     st.markdown(
         f'<div class="hero"><div class="hero-title">{title}</div>'
         f'<div class="hero-sub">{sub}</div></div>',
@@ -369,28 +370,36 @@ def library() -> dict[str, set[int]]:
     return docs
 
 
+def handle_uploads(files) -> bool:
+    """Save newly uploaded files and index them. Returns True if anything new was added."""
+    st.session_state.indexed_uploads &= {(u.name, u.size) for u in files}
+    new_files = [u for u in files if (u.name, u.size) not in st.session_state.indexed_uploads]
+    if not new_files:
+        return False
+    rag_agent.DOCS_DIR.mkdir(exist_ok=True)
+    with st.spinner("Indexing documents"):
+        for u in new_files:
+            safe_name = re.sub(r"[^\w.\-]+", "_", u.name)  # keeps citations readable
+            (rag_agent.DOCS_DIR / safe_name).write_bytes(u.getbuffer())
+            st.session_state.indexed_uploads.add((u.name, u.size))
+        rag_agent.ingest()
+    return True
+
+
 # --------------------------------------------------------------------------
 # Sidebar: library
 # --------------------------------------------------------------------------
 
 with st.sidebar:
     st.markdown('<div class="side-title">Library</div>', unsafe_allow_html=True)
-    uploads = st.file_uploader(
-        "Add documents",
-        type=["pdf", "txt", "md"],
-        accept_multiple_files=True,
-    )
-
-    st.session_state.indexed_uploads &= {(u.name, u.size) for u in uploads}
-    new_files = [u for u in uploads if (u.name, u.size) not in st.session_state.indexed_uploads]
-    if new_files:
-        rag_agent.DOCS_DIR.mkdir(exist_ok=True)
-        with st.spinner("Indexing documents"):
-            for u in new_files:
-                safe_name = re.sub(r"[^\w.\-]+", "_", u.name)  # keeps citations readable
-                (rag_agent.DOCS_DIR / safe_name).write_bytes(u.getbuffer())
-                st.session_state.indexed_uploads.add((u.name, u.size))
-            rag_agent.ingest()
+    if library():
+        side_uploads = st.file_uploader(
+            "Add documents",
+            type=["pdf", "txt", "md"],
+            accept_multiple_files=True,
+            key="upload_side",
+        )
+        handle_uploads(side_uploads)
 
     docs = library()
     st.markdown('<div class="side-label">Documents</div>', unsafe_allow_html=True)
@@ -412,7 +421,7 @@ with st.sidebar:
                 st.rerun()
             st.caption("To add the same file again, clear it from the upload box first.")
     else:
-        st.markdown('<div class="side-note">No documents yet.</div>', unsafe_allow_html=True)
+        st.markdown('<div class="side-note">No documents yet. Add your first one on the main page.</div>', unsafe_allow_html=True)
 
     notes = sorted(rag_agent.NOTES_DIR.glob("*.md")) if rag_agent.NOTES_DIR.exists() else []
     if notes:
@@ -436,10 +445,17 @@ topbar()
 
 if not docs:
     hero()
+    first_uploads = st.file_uploader(
+        "Add a PDF, text or Markdown file to start",
+        type=["pdf", "txt", "md"],
+        accept_multiple_files=True,
+        key="upload_main",
+    )
+    if handle_uploads(first_uploads):
+        st.rerun()
     st.markdown(
-        '<div class="empty"><div class="t">Add a document to start</div>'
-        "<p>Upload a PDF, text or Markdown file in the sidebar. "
-        "Answers use only what is in your files.</p></div>",
+        '<div class="side-note" style="text-align:center;margin-top:0.8rem">'
+        "Answers use only what is in your files.</div>",
         unsafe_allow_html=True,
     )
     st.stop()
