@@ -158,6 +158,9 @@ section[data-testid="stSidebar"] .side-note { color: var(--muted); }
 [data-baseweb="select"] * { color: var(--text) !important; }
 [data-baseweb="popover"] * { background-color: var(--panel); color: var(--text); }
 
+.step { display: flex; gap: 0.6rem; align-items: baseline; color: var(--muted); font-size: 0.88rem; margin: 0.3rem 0; }
+.step .n { border: 1px solid #3A3A3A; border-radius: 5px; padding: 0 0.38rem; font-size: 0.72rem; color: var(--white); }
+
 @media (max-width: 640px) {
   .hero { padding-top: 2rem; }
 }
@@ -227,6 +230,25 @@ def show_sources(sources: list) -> None:
             )
 
 
+def show_extras(answer: str, sources: list, steps: list) -> None:
+    """Under an answer: citation check, the agent's steps, and the passages it read."""
+    cited = {(f, int(p)) for f, p in ONE_CITE.findall(answer)}
+    seen = {(h["source"], int(h["page"])) for h in sources}
+    missing = sorted(cited - seen)
+    if missing:
+        names = ", ".join(f"{f} p.{p}" for f, p in missing)
+        st.caption(f"Could not verify: {names}. The agent did not read that page for this answer, "
+                   "so check it yourself.")
+    if steps:
+        with st.expander(f"Agent steps ({len(steps)})"):
+            rows = "".join(
+                f'<div class="step"><span class="n">{i}</span><span>{html.escape(s["summary"])}</span></div>'
+                for i, s in enumerate(steps, 1)
+            )
+            st.markdown(rows, unsafe_allow_html=True)
+    show_sources(sources)
+
+
 def friendly_error(e: Exception) -> str:
     s = str(e)
     if "429" in s:
@@ -248,7 +270,7 @@ def get_secret(name: str):
         return None
 
 
-def stream_answer(question: str) -> tuple[str, list]:
+def stream_answer(question: str) -> tuple[str, list, list]:
     """Show the answer as it is written. Falls back to a normal request if streaming fails."""
     history = st.session_state.history
     start_len = len(history)
@@ -269,7 +291,7 @@ def stream_answer(question: str) -> tuple[str, list]:
                               unsafe_allow_html=True)
         note.empty()
         box.markdown(render_answer(answer), unsafe_allow_html=True)
-        return answer, list(rag_agent.last_hits)
+        return answer, list(rag_agent.last_hits), list(rag_agent.last_steps)
     except Exception as e:
         del history[start_len:]  # drop the half-finished turn
         note.empty()
@@ -281,13 +303,13 @@ def stream_answer(question: str) -> tuple[str, list]:
                 with st.spinner("Searching your documents"):
                     text, _ = rag_agent.ask(question, history)
                 box.markdown(render_answer(text), unsafe_allow_html=True)
-                return text, list(rag_agent.last_hits)
+                return text, list(rag_agent.last_hits), list(rag_agent.last_steps)
             except Exception as e2:
                 del history[start_len:]
                 e = e2
         message = friendly_error(e)
         box.markdown(render_answer(message), unsafe_allow_html=True)
-        return message, []
+        return message, [], []
 
 
 # --------------------------------------------------------------------------
@@ -392,6 +414,15 @@ with st.sidebar:
     else:
         st.markdown('<div class="side-note">No documents yet.</div>', unsafe_allow_html=True)
 
+    notes = sorted(rag_agent.NOTES_DIR.glob("*.md")) if rag_agent.NOTES_DIR.exists() else []
+    if notes:
+        st.markdown('<div class="side-label">Saved notes</div>', unsafe_allow_html=True)
+        for note in notes:
+            body = note.read_text(encoding="utf-8")
+            with st.expander(note.stem.replace("_", " ")):
+                st.markdown(body)
+                st.download_button("Download", body, file_name=note.name, key=f"dl-{note.name}")
+
     if st.session_state.display and st.button("New conversation"):
         st.session_state.display = []
         st.session_state.history = []
@@ -419,18 +450,19 @@ if st.session_state.display or st.session_state.pending:
     st.markdown(f'<div class="frame-label">Conversation with {count} document{plural}</div>',
                 unsafe_allow_html=True)
 else:
-    hero("What would you like to know?", f"{count} document{plural} ready to search.")
+    hero("What would you like to do?", f"{count} document{plural} ready. Ask questions, get a quiz, or plan your revision.")
 
-for role, text, sources in st.session_state.display:
+for role, text, sources, steps in st.session_state.display:
     with st.chat_message(role):
         st.markdown(render_answer(text) if role == "assistant" else html.escape(text),
                     unsafe_allow_html=True)
-        show_sources(sources)
+        if role == "assistant":
+            show_extras(text, sources, steps)
 
 STARTERS = {
     "Summarize": "Summarize these documents",
-    "Key points": "What are the key points?",
-    "Dates and amounts": "List any dates, amounts or deadlines",
+    "Make a quiz": "Create a 5-question quiz from these documents, with answers and page citations",
+    "Study plan": "Make a 3-day revision plan from these documents and save it as a note",
 }
 if not st.session_state.display and not st.session_state.pending:
     cols = st.columns(len(STARTERS))
@@ -445,11 +477,13 @@ if not question and st.session_state.pending:
     question, st.session_state.pending = st.session_state.pending, None
 
 if question:
-    st.session_state.display.append(("user", question, []))
+    st.session_state.display.append(("user", question, [], []))
     with st.chat_message("user"):
         st.markdown(html.escape(question), unsafe_allow_html=True)
 
     with st.chat_message("assistant"):
-        answer, sources = stream_answer(question)
-        show_sources(sources)
-    st.session_state.display.append(("assistant", answer, sources))
+        answer, sources, steps = stream_answer(question)
+        show_extras(answer, sources, steps)
+    st.session_state.display.append(("assistant", answer, sources, steps))
+    if any(step["tool"] == "save_note" for step in steps):
+        st.rerun()  # refresh the sidebar so the new note shows up
