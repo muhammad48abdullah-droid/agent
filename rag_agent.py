@@ -1,5 +1,6 @@
 """
-Chat with your documents: a RAG agent with citations. Works with FREE LLM providers.
+Pagewise agent: research and study over your own documents, with citations.
+Works with FREE LLM providers.
 
 Setup:
     pip install openai pypdf
@@ -39,12 +40,16 @@ no downloads, no vector database. The agent is told to search with specific keyw
 and to retry with synonyms, which makes up for the lack of semantic matching.
 """
 
+import ast
 import hashlib
 import json
 import math
+import operator
 import os
 import re
 import sys
+import urllib.parse
+import urllib.request
 from collections import Counter
 from pathlib import Path
 
@@ -55,10 +60,11 @@ MODEL = os.environ.get("LLM_MODEL", "openai/gpt-oss-120b")
 BASE_URL = os.environ.get("LLM_BASE_URL", "https://api.groq.com/openai/v1")
 DOCS_DIR = Path("docs")
 INDEX_FILE = Path("index.json")
+NOTES_DIR = Path("notes")
 CHUNK_SIZE = 1000      # characters per chunk
 CHUNK_OVERLAP = 150    # shared characters between neighbouring chunks
 TOP_K = 5              # chunks returned per search
-MAX_STEPS = 8
+MAX_STEPS = 12
 
 client = OpenAI(base_url=BASE_URL, api_key=os.environ.get("LLM_API_KEY") or "missing")
 
@@ -151,7 +157,8 @@ class Index:
 
 
 index = Index(INDEX_FILE)
-last_hits: list[dict] = []  # passages retrieved for the most recent question
+last_hits: list[dict] = []   # passages the agent read for the most recent question
+last_steps: list[dict] = []  # tool calls the agent made for the most recent question
 
 # --------------------------------------------------------------------------
 # 2. INGESTION
@@ -258,11 +265,117 @@ def search_documents(query: str) -> str:
 
 
 def list_documents() -> str:
-    names = sorted({c["source"] for c in index.chunks})
-    return "\n".join(names) if names else "No documents indexed."
+    pages: dict[str, set] = {}
+    for c in index.chunks:
+        pages.setdefault(c["source"], set()).add(c["page"])
+    if not pages:
+        return "No documents indexed."
+    return "\n".join(f"{name} ({len(p)} pages)" for name, p in sorted(pages.items()))
 
 
-TOOL_FUNCTIONS = {"search_documents": search_documents, "list_documents": list_documents}
+def read_page(source: str, page: int) -> str:
+    """Return the full text of one page of a document."""
+    page = int(page)
+    parts = [c for c in index.chunks if c["source"] == source and c["page"] == page]
+    if not parts:
+        pages = sorted({c["page"] for c in index.chunks if c["source"] == source})
+        if not pages:
+            return f"No document named {source}. Call list_documents to see the exact names."
+        return f"{source} has no page {page}. Pages available: {pages[0]} to {pages[-1]}."
+    text = " ".join(c["text"] for c in parts)
+    last_hits[:] = [h for h in last_hits if not (h["source"] == source and h["page"] == page)]
+    last_hits.append({"source": source, "page": page, "text": text})
+    return f"[{source}, p.{page}]\n{text[:6000]}"
+
+
+def save_note(title: str, content: str) -> str:
+    """Save a study note (summary, quiz, plan) so the user can read and download it later."""
+    NOTES_DIR.mkdir(exist_ok=True)
+    slug = re.sub(r"[^\w\-]+", "_", title.strip())[:60].strip("_") or "note"
+    (NOTES_DIR / f"{slug}.md").write_text(f"# {title}\n\n{content}\n", encoding="utf-8")
+    return f"Saved note '{title}'. The user can find it under Saved notes in the sidebar."
+
+
+_OPS = {
+    ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+    ast.Div: operator.truediv, ast.Pow: operator.pow, ast.Mod: operator.mod,
+    ast.USub: operator.neg,
+}
+
+
+def _eval(node):
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        return node.value
+    if isinstance(node, ast.BinOp) and type(node.op) in _OPS:
+        return _OPS[type(node.op)](_eval(node.left), _eval(node.right))
+    if isinstance(node, ast.UnaryOp) and type(node.op) in _OPS:
+        return _OPS[type(node.op)](_eval(node.operand))
+    raise ValueError("Unsupported expression")
+
+
+def calculator(expression: str) -> str:
+    """Safely evaluate a math expression (no eval)."""
+    return str(_eval(ast.parse(expression, mode="eval").body))
+
+
+def wikipedia_lookup(topic: str) -> str:
+    """Short background summary from Wikipedia, for things the documents don't cover."""
+    try:
+        headers = {"User-Agent": "Pagewise/1.0 (study agent)"}
+        search_url = "https://en.wikipedia.org/w/api.php?" + urllib.parse.urlencode(
+            {"action": "opensearch", "search": topic, "limit": 1, "format": "json"}
+        )
+        with urllib.request.urlopen(urllib.request.Request(search_url, headers=headers), timeout=10) as r:
+            titles = json.load(r)[1]
+        if not titles:
+            return "No Wikipedia article found for that topic."
+        summary_url = "https://en.wikipedia.org/api/rest_v1/page/summary/" + urllib.parse.quote(
+            titles[0].replace(" ", "_")
+        )
+        with urllib.request.urlopen(urllib.request.Request(summary_url, headers=headers), timeout=10) as r:
+            data = json.load(r)
+        return f"Wikipedia, {data.get('title', titles[0])}:\n{data.get('extract', 'No summary available.')[:1500]}"
+    except Exception as e:
+        return f"Wikipedia lookup failed: {e}"
+
+
+def describe_call(name: str, args: dict) -> str:
+    """A short human-readable line for each tool call."""
+    if name == "search_documents":
+        return f'Searched the documents for "{args.get("query", "")}"'
+    if name == "read_page":
+        return f'Read {args.get("source", "")} page {args.get("page", "")}'
+    if name == "list_documents":
+        return "Checked which documents are available"
+    if name == "save_note":
+        return f'Saved the note "{args.get("title", "")}"'
+    if name == "calculator":
+        return f'Calculated {args.get("expression", "")}'
+    if name == "wikipedia_lookup":
+        return f'Looked up "{args.get("topic", "")}" on Wikipedia'
+    return name
+
+
+def run_tool(name: str, args) -> str:
+    """Run one tool, record the step, and return the result (or the error) as text."""
+    try:
+        out = str(TOOL_FUNCTIONS[name](**args))
+    except Exception as e:  # let the model see the error and recover
+        out = f"Error: {e}"
+    last_steps.append(
+        {"tool": name, "summary": describe_call(name, args if isinstance(args, dict) else {})}
+    )
+    return out
+
+
+TOOL_FUNCTIONS = {
+    "search_documents": search_documents,
+    "list_documents": list_documents,
+    "read_page": read_page,
+    "save_note": save_note,
+    "calculator": calculator,
+    "wikipedia_lookup": wikipedia_lookup,
+}
 
 TOOLS = [
     {
@@ -295,13 +408,59 @@ TOOLS = [
     },
 ]
 
-SYSTEM_PROMPT = """You are a document Q&A assistant.
-- Answer ONLY from passages returned by your tools. Search before answering.
-- Search with short, specific keywords. If results are poor, retry with synonyms or related terms.
-- Cite every claim like (report.pdf, p.4).
-- If the documents do not contain the answer after a couple of searches, say so plainly. Never guess or use outside knowledge.
-- For broad or multi-part questions, search more than once with different queries.
-- Keep answers clear and concise."""
+def _tool(name, description, properties, required):
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {"type": "object", "properties": properties, "required": required},
+        },
+    }
+
+
+TOOLS += [
+    _tool(
+        "read_page",
+        "Read the full text of one page of a document. Use it when search snippets are not "
+        "enough, or to read a document page by page for summaries and quizzes.",
+        {"source": {"type": "string", "description": "Exact file name from list_documents"},
+         "page": {"type": "integer", "description": "Page number"}},
+        ["source", "page"],
+    ),
+    _tool(
+        "save_note",
+        "Save a note (summary, quiz, revision plan) for the user to read and download later. "
+        "Only call this when the user asks to save something.",
+        {"title": {"type": "string"}, "content": {"type": "string", "description": "Full note text in Markdown, with citations"}},
+        ["title", "content"],
+    ),
+    _tool(
+        "calculator",
+        "Evaluate a math expression such as '(12.5 * 4) / 3'.",
+        {"expression": {"type": "string"}},
+        ["expression"],
+    ),
+    _tool(
+        "wikipedia_lookup",
+        "Short background summary from Wikipedia, for topics the documents do not cover. "
+        "Never cite it as a document page.",
+        {"topic": {"type": "string"}},
+        ["topic"],
+    ),
+]
+
+SYSTEM_PROMPT = """You are Pagewise, a research and study agent that works over the user's own documents. You act through tools.
+
+How to work:
+- Simple question: search the documents, then answer.
+- Bigger task (summary, quiz, comparison, revision plan, anything with several parts): first decide a short plan, then carry it out with several tool calls. Use list_documents to see what exists, search_documents for each topic or sub-question, and read_page to read pages in full when snippets are not enough. Gather enough material before you write.
+- Facts from the documents must be cited like (report.pdf, p.4), using exact file names and page numbers that your tools returned.
+- Use wikipedia_lookup only for background the documents lack. Say clearly when something comes from Wikipedia, and never cite it as a document page.
+- Use calculator for arithmetic.
+- Call save_note only when the user asks to save something. Put the full content in it, including citations.
+- If the documents do not contain the answer, say so. Never guess.
+- Keep the final answer clear and concise. Use lists for quizzes and plans, and give quiz answers with their page citations."""
 
 # --------------------------------------------------------------------------
 # 4. AGENT LOOP
@@ -310,6 +469,7 @@ SYSTEM_PROMPT = """You are a document Q&A assistant.
 
 def ask(question: str, history: list) -> tuple[str, list]:
     last_hits.clear()
+    last_steps.clear()
     history.append({"role": "user", "content": question})
 
     for _ in range(MAX_STEPS):
@@ -340,10 +500,10 @@ def ask(question: str, history: list) -> tuple[str, list]:
         for call in msg.tool_calls:
             try:
                 args = json.loads(call.function.arguments or "{}")
-                print(f"  [tool] {call.function.name}({args})")
-                out = TOOL_FUNCTIONS[call.function.name](**args)
-            except Exception as e:  # let the model see the error and recover
-                out = f"Error: {e}"
+            except Exception:
+                args = {}
+            print(f"  [tool] {call.function.name}({args})")
+            out = run_tool(call.function.name, args)
             history.append({"role": "tool", "tool_call_id": call.id, "content": out})
 
     return "I couldn't finish within the step limit. Try a more specific question.", history
@@ -356,6 +516,7 @@ def ask_stream(question: str, history: list):
         ("reset", "")     discard text shown so far (the model went on to call a tool)
     The history list is updated in place."""
     last_hits.clear()
+    last_steps.clear()
     history.append({"role": "user", "content": question})
 
     for _ in range(MAX_STEPS):
@@ -405,11 +566,10 @@ def ask_stream(question: str, history: list):
         for n, c in enumerate(ordered):
             try:
                 args = json.loads(c["arguments"] or "{}")
-                yield ("status", f'Searching for "{args.get("query", "")}"' if args.get("query")
-                       else "Checking the library")
-                out = TOOL_FUNCTIONS[c["name"]](**args)
-            except Exception as e:  # let the model see the error and recover
-                out = f"Error: {e}"
+            except Exception:
+                args = {}
+            yield ("status", describe_call(c["name"], args))
+            out = run_tool(c["name"], args)
             history.append({"role": "tool", "tool_call_id": c["id"] or f"call_{n}", "content": out})
 
     yield ("text", "I couldn't finish within the step limit. Try a more specific question.")
