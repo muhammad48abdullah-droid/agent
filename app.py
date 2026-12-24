@@ -171,6 +171,21 @@ section[data-testid="stSidebar"] .side-note { color: var(--muted); }
 .why { color: var(--muted); font-size: 0.86rem; margin: 0 0 1rem; }
 .score { font-size: 1.05rem; font-weight: 600; color: var(--white); margin: 0.8rem 0 0.4rem; }
 
+.tasks { margin: 0.6rem 0 1rem; }
+.task {
+  display: flex; align-items: center; gap: 0.8rem; padding: 0.65rem 0.85rem; margin-bottom: 0.4rem;
+  border: 1px solid var(--line-soft); border-radius: 10px; background: var(--panel);
+}
+.task .tt { font-size: 0.95rem; }
+.task .ts { margin-left: auto; font-size: 0.8rem; color: var(--muted); white-space: nowrap; }
+.task.running { border-color: #6A6A6A; }
+.task.running .ts, .task.retrying .ts { color: var(--white); }
+.task.retrying { border-color: #6A6A6A; }
+.task.done .ts { color: #9AD9A8; }
+.task.warn .ts { color: #E6C77A; }
+.task.failed .ts { color: #F0A3A3; }
+.issue { color: var(--muted); font-size: 0.84rem; margin: 0 0 0.5rem 2rem; }
+
 @media (max-width: 640px) {
   .hero { padding-top: 2rem; }
 }
@@ -276,6 +291,9 @@ def show_quiz(quiz: dict, key: str) -> None:
     else:
         total = len(quiz["questions"])
         st.markdown(f'<div class="score">Score: {score} of {total}</div>', unsafe_allow_html=True)
+        if not st.session_state.get(f"{key}-recorded"):
+            rag_agent.record_quiz_result(quiz["title"], score, total, [q["question"] for q in missed])
+            st.session_state[f"{key}-recorded"] = True
         if missed and st.button("Quiz me on what I missed", key=f"{key}-redo"):
             topics = "; ".join(q["question"] for q in missed)
             st.session_state.pending = (
@@ -311,6 +329,113 @@ def show_extras(answer: str, sources: list, steps: list, key: str) -> None:
             )
             st.markdown(rows, unsafe_allow_html=True)
     show_sources(sources)
+
+
+STATUS_LABEL = {"queued": "Queued", "running": "Working", "retrying": "Retrying",
+                "done": "Done", "warn": "Needs a check", "failed": "Failed"}
+
+
+def progress_html(tasks: list) -> str:
+    rows = "".join(
+        f'<div class="task {t["status"]}"><span class="tt">{html.escape(t["title"])}</span>'
+        f'<span class="ts">{STATUS_LABEL[t["status"]]}</span></div>'
+        for t in tasks
+    )
+    return f'<div class="tasks">{rows}</div>'
+
+
+def run_mission_live(goal: str) -> None:
+    """Run a mission and show the task board updating as the agent works."""
+    for k in [k for k in st.session_state if str(k).startswith("mission-")]:
+        del st.session_state[k]  # forget the previous mission's quiz answers
+    tasks: list = []
+    stage, board = st.empty(), st.empty()
+    result = None
+    try:
+        for ev in mission.run_mission(goal):
+            kind = ev[0]
+            if kind == "stage":
+                stage.markdown(f'<div class="side-note">{html.escape(ev[1])}</div>', unsafe_allow_html=True)
+            elif kind == "plan":
+                tasks = [{"title": t["title"], "status": "queued"} for t in ev[1]]
+            elif kind == "task":
+                tasks[ev[1]]["status"] = ev[2]
+            elif kind == "replan":
+                tasks = tasks[: ev[1]] + [{"title": t["title"], "status": "queued"} for t in ev[2]]
+            elif kind == "done":
+                result = ev[1]
+            board.markdown(progress_html(tasks), unsafe_allow_html=True)
+    except Exception as e:
+        stage.empty()
+        st.error(str(e) if isinstance(e, RuntimeError) else friendly_error(e))
+        return
+    st.session_state.mission_result = result
+    st.rerun()
+
+
+def show_mission_result(res: dict) -> None:
+    st.markdown(f'<div class="frame-label">Report for: {html.escape(res["goal"][:100])}</div>',
+                unsafe_allow_html=True)
+    st.markdown(render_answer(res["report"]), unsafe_allow_html=True)
+
+    for n, quiz in enumerate(res["quizzes"]):
+        show_quiz(quiz, f"mission-{n}")
+    for w in res["weak_claims"][:3]:
+        st.caption(f'Check this claim: "{w["claim"]}" ({w["cite"]}). {w["reason"]}')
+
+    with st.expander("How the agent worked"):
+        rows = ""
+        for i, t in enumerate(res["tasks"], 1):
+            retried = ", retried once" if t["attempts"] > 1 else ""
+            rows += (f'<div class="step"><span class="n">{i}</span>'
+                     f'<span>{html.escape(t["title"])}: {STATUS_LABEL[t["status"]].lower()}{retried}</span></div>')
+            for issue in t["issues"][:2]:
+                rows += f'<div class="issue">{html.escape(issue[:200])}</div>'
+        review = res["review"]
+        if review["complete"]:
+            verdict = "The review found nothing missing."
+        elif review.get("revised"):
+            verdict = "The review found gaps (" + "; ".join(review["gaps"]) + "), and the agent filled them."
+        else:
+            verdict = "The review found gaps (" + "; ".join(review["gaps"]) + ")."
+        rows += f'<div class="why" style="margin-top:0.8rem">{html.escape(verdict)}</div>'
+        rows += (f'<div class="why">{res["model_calls"]} model calls in {res["seconds"]}s. '
+                 f'Saved as the note "{html.escape(res["note_title"])}".</div>')
+        st.markdown(rows, unsafe_allow_html=True)
+
+    st.download_button("Download report", res["report"], file_name="mission-report.md", key="mission-dl")
+    show_sources(res["sources"])
+
+
+MISSION_EXAMPLES = {
+    "Exam prep": "Prepare me for an exam on these documents: summarize the key topics, then quiz me on them",
+    "Weak spots": "Using what you remember about my quiz results, build a focused revision plan and quiz me on my weak topics",
+    "Key facts": "Extract the most important dates, names and numbers from these documents and explain why each matters",
+}
+
+
+def render_mission() -> None:
+    st.markdown('<div class="frame-label">Mission</div>', unsafe_allow_html=True)
+    st.markdown(
+        '<div class="side-note" style="margin-bottom:0.7rem">Give the agent a goal. It plans, works through '
+        "the tasks on its own, checks each result against the pages, fixes what fails, and hands back a report. "
+        "It can take a minute or two.</div>",
+        unsafe_allow_html=True,
+    )
+    result = st.session_state.get("mission_result")
+    goal = st.text_area("Goal", key="mission_goal", height=96, label_visibility="collapsed",
+                        placeholder="Prepare me for an exam: summarize the key topics, then quiz me on them")
+    if not goal.strip() and not result:
+        cols = st.columns(len(MISSION_EXAMPLES))
+        for col, (label, text) in zip(cols, MISSION_EXAMPLES.items()):
+            col.button(label, key=f"ex-{label}", use_container_width=True,
+                       on_click=lambda t=text: st.session_state.update(mission_goal=t))
+    if st.button("Start mission", key="mission_start") and goal.strip():
+        st.session_state.pop("mission_result", None)
+        run_mission_live(goal.strip())
+        return
+    if result:
+        show_mission_result(result)
 
 
 def friendly_error(e: Exception) -> str:
@@ -414,6 +539,7 @@ os.environ["LLM_API_KEY"] = api_key
 
 # Import after the key is set: rag_agent creates its API client on import
 # (it also reads LLM_BASE_URL and LLM_MODEL from the environment).
+import mission  # noqa: E402
 import rag_agent  # noqa: E402
 
 # --------------------------------------------------------------------------
@@ -495,6 +621,12 @@ with st.sidebar:
                 st.markdown(body)
                 st.download_button("Download", body, file_name=note.name, key=f"dl-{note.name}")
 
+    with st.expander("What the agent remembers"):
+        st.markdown(rag_agent.recall_memory())
+        if st.button("Forget everything", key="forget"):
+            rag_agent.forget_everything()
+            st.rerun()
+
     if st.session_state.display and st.button("New conversation"):
         st.session_state.display = []
         st.session_state.history = []
@@ -521,6 +653,11 @@ if not docs:
         "Answers use only what is in your files.</div>",
         unsafe_allow_html=True,
     )
+    st.stop()
+
+mode = st.radio("Mode", ["Chat", "Mission"], horizontal=True, key="mode", label_visibility="collapsed")
+if mode == "Mission":
+    render_mission()
     st.stop()
 
 count = len(docs)
