@@ -48,6 +48,7 @@ import operator
 import os
 import re
 import sys
+import time
 import urllib.parse
 import urllib.request
 from collections import Counter
@@ -339,6 +340,98 @@ def wikipedia_lookup(topic: str) -> str:
         return f"Wikipedia lookup failed: {e}"
 
 
+_extra: dict = {}  # a tool can attach structured data (plan, quiz) to its step through this
+
+
+def make_plan(goal: str, steps: list) -> str:
+    """Record the agent's plan so the user can see it."""
+    if not isinstance(steps, list) or not steps:
+        return "Error: provide a list of 3 to 6 short steps."
+    _extra["plan"] = {"goal": str(goal), "steps": [str(x) for x in steps][:8]}
+    return "Plan recorded. Now carry it out step by step with your tools."
+
+
+def _answer_index(answer, options: list) -> int:
+    """Accept 0-based numbers, letters (A-E) or the option text itself."""
+    if isinstance(answer, int):
+        return answer
+    text = str(answer).strip()
+    if text.isdigit():
+        return int(text)
+    if len(text) == 1 and text.upper() in "ABCDE":
+        return "ABCDE".index(text.upper())
+    for i, option in enumerate(options):
+        if option.strip().lower() == text.lower():
+            return i
+    raise ValueError("unrecognised answer")
+
+
+def create_quiz(title: str, questions: list) -> str:
+    """Show the user an interactive multiple-choice quiz."""
+    if not isinstance(questions, list) or not 1 <= len(questions) <= 10:
+        return "Error: provide between 1 and 10 questions."
+    clean = []
+    for i, q in enumerate(questions, 1):
+        try:
+            options = [str(o) for o in q["options"]]
+            answer = _answer_index(q["answer"], options)
+            if not 2 <= len(options) <= 5 or not 0 <= answer < len(options):
+                raise ValueError("bad options")
+            clean.append(
+                {
+                    "question": str(q["question"]),
+                    "options": options,
+                    "answer": answer,
+                    "source": str(q.get("source", "")),
+                    "page": int(q.get("page", 0) or 0),
+                    "explanation": str(q.get("explanation", "")),
+                }
+            )
+        except Exception:
+            return (
+                f"Error: question {i} is invalid. Each question needs: question, options (2 to 5 "
+                "strings), answer (index of the correct option, starting at 0), source, page, explanation."
+            )
+    _extra["quiz"] = {"title": str(title), "questions": clean}
+    return (
+        f"Quiz '{title}' with {len(clean)} questions is now shown to the user as an interactive quiz. "
+        "Do not repeat the questions or answers. Reply with one short sentence."
+    )
+
+
+CITE_RE = re.compile(r"([\w\-.]+\.(?:pdf|txt|md))\s*,\s*pp?\.?\s*(\d+)", re.I)
+
+
+def grounding_report(answer: str, sources: list, threshold: float = 0.4) -> list[dict]:
+    """Heuristic check: for every sentence that cites a page, how much of its wording appears
+    in the text the agent actually read from that page? Flags weakly supported claims."""
+    pages: dict[tuple, list] = {}
+    for h in sources:
+        pages.setdefault((h["source"], int(h["page"])), []).append(h["text"])
+    page_words = {k: set(tokenize(" ".join(v))) for k, v in pages.items()}
+
+    flagged = []
+    for sentence in re.split(r"(?<=[.!?])\s+|\n+", answer):
+        cites = CITE_RE.findall(sentence)
+        if not cites:
+            continue
+        words = set(tokenize(CITE_RE.sub("", sentence)))
+        if len(words) < 4:
+            continue
+        claim = sentence.strip()[:140]
+        for source, page in cites:
+            known = page_words.get((source, int(page)))
+            if known is None:
+                flagged.append({"claim": claim, "cite": f"{source} p.{page}",
+                                "reason": "The agent did not read that page for this answer."})
+                continue
+            overlap = len(words & known) / len(words)
+            if overlap < threshold:
+                flagged.append({"claim": claim, "cite": f"{source} p.{page}",
+                                "reason": f"Only {overlap:.0%} of its wording appears in what was read from that page."})
+    return flagged
+
+
 def describe_call(name: str, args: dict) -> str:
     """A short human-readable line for each tool call."""
     if name == "search_documents":
@@ -353,18 +446,30 @@ def describe_call(name: str, args: dict) -> str:
         return f'Calculated {args.get("expression", "")}'
     if name == "wikipedia_lookup":
         return f'Looked up "{args.get("topic", "")}" on Wikipedia'
+    if name == "make_plan":
+        steps = args.get("steps")
+        return f"Made a plan with {len(steps) if isinstance(steps, list) else 0} steps"
+    if name == "create_quiz":
+        return f'Created the quiz "{args.get("title", "")}"'
     return name
 
 
 def run_tool(name: str, args) -> str:
-    """Run one tool, record the step, and return the result (or the error) as text."""
+    """Run one tool, record the step (with timing), and return the result or error as text."""
+    _extra.clear()
+    started = time.perf_counter()
     try:
         out = str(TOOL_FUNCTIONS[name](**args))
     except Exception as e:  # let the model see the error and recover
         out = f"Error: {e}"
-    last_steps.append(
-        {"tool": name, "summary": describe_call(name, args if isinstance(args, dict) else {})}
-    )
+    step = {
+        "tool": name,
+        "summary": describe_call(name, args if isinstance(args, dict) else {}),
+        "seconds": round(time.perf_counter() - started, 1),
+    }
+    if not out.startswith("Error"):
+        step.update(_extra)
+    last_steps.append(step)
     return out
 
 
@@ -375,6 +480,8 @@ TOOL_FUNCTIONS = {
     "save_note": save_note,
     "calculator": calculator,
     "wikipedia_lookup": wikipedia_lookup,
+    "make_plan": make_plan,
+    "create_quiz": create_quiz,
 }
 
 TOOLS = [
@@ -421,6 +528,36 @@ def _tool(name, description, properties, required):
 
 TOOLS += [
     _tool(
+        "make_plan",
+        "Write a short plan (3 to 6 steps) before starting any multi-part task. The user can see it.",
+        {"goal": {"type": "string"}, "steps": {"type": "array", "items": {"type": "string"}}},
+        ["goal", "steps"],
+    ),
+    _tool(
+        "create_quiz",
+        "Show the user an interactive multiple-choice quiz that they can answer and score. "
+        "Read the relevant pages first, and give the source file and page for every question.",
+        {
+            "title": {"type": "string"},
+            "questions": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "question": {"type": "string"},
+                        "options": {"type": "array", "items": {"type": "string"}},
+                        "answer": {"type": "integer", "description": "Index of the correct option, starting at 0"},
+                        "source": {"type": "string", "description": "Exact file name"},
+                        "page": {"type": "integer"},
+                        "explanation": {"type": "string", "description": "One sentence on why the answer is right"},
+                    },
+                    "required": ["question", "options", "answer"],
+                },
+            },
+        },
+        ["title", "questions"],
+    ),
+    _tool(
         "read_page",
         "Read the full text of one page of a document. Use it when search snippets are not "
         "enough, or to read a document page by page for summaries and quizzes.",
@@ -454,9 +591,10 @@ SYSTEM_PROMPT = """You are Pagewise, a research and study agent that works over 
 
 How to work:
 - Simple question: search the documents, then answer.
-- Bigger task (summary, quiz, comparison, revision plan, anything with several parts): first decide a short plan, then carry it out with several tool calls. Use list_documents to see what exists, search_documents for each topic or sub-question, and read_page to read pages in full when snippets are not enough. Gather enough material before you write.
+- Bigger task (summary, quiz, comparison, revision plan, anything with several parts): first call make_plan with 3 to 6 short steps, then carry it out with several tool calls. Use list_documents to see what exists, search_documents for each topic or sub-question, and read_page to read pages in full when snippets are not enough. Gather enough material before you write.
 - Facts from the documents must be cited like (report.pdf, p.4), using exact file names and page numbers that your tools returned.
 - Use wikipedia_lookup only for background the documents lack. Say clearly when something comes from Wikipedia, and never cite it as a document page.
+- To quiz the user, search and read only the pages you need (a few is enough), then call create_quiz. It shows an interactive quiz, so never write quiz questions or answers in plain text unless the user asks for a text version.
 - Use calculator for arithmetic.
 - Call save_note only when the user asks to save something. Put the full content in it, including citations.
 - If the documents do not contain the answer, say so. Never guess.
