@@ -20,3 +20,6 @@ venv/
 
 # Search index
 index.json
+
+# Agent memory
+memory.json
