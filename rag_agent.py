@@ -62,6 +62,7 @@ BASE_URL = os.environ.get("LLM_BASE_URL", "https://api.groq.com/openai/v1")
 DOCS_DIR = Path("docs")
 INDEX_FILE = Path("index.json")
 NOTES_DIR = Path("notes")
+MEMORY_FILE = Path("memory.json")
 CHUNK_SIZE = 1000      # characters per chunk
 CHUNK_OVERLAP = 150    # shared characters between neighbouring chunks
 TOP_K = 5              # chunks returned per search
@@ -340,6 +341,54 @@ def wikipedia_lookup(topic: str) -> str:
         return f"Wikipedia lookup failed: {e}"
 
 
+def load_memory() -> dict:
+    try:
+        data = json.loads(MEMORY_FILE.read_text(encoding="utf-8"))
+        return {"notes": list(data.get("notes", [])), "quizzes": list(data.get("quizzes", []))}
+    except Exception:
+        return {"notes": [], "quizzes": []}
+
+
+def _save_memory(memory: dict) -> None:
+    MEMORY_FILE.write_text(json.dumps(memory), encoding="utf-8")
+
+
+def remember(note: str) -> str:
+    """Store a lasting fact about the user or their goals (exam date, weak topic, preference)."""
+    memory = load_memory()
+    note = str(note).strip()[:300]
+    if note and note not in memory["notes"]:
+        memory["notes"] = (memory["notes"] + [note])[-30:]
+        _save_memory(memory)
+    return "Remembered."
+
+
+def record_quiz_result(title: str, score: int, total: int, missed: list) -> None:
+    memory = load_memory()
+    memory["quizzes"] = (memory["quizzes"] + [
+        {"title": str(title)[:80], "score": int(score), "total": int(total),
+         "missed": [str(m)[:160] for m in missed][:10]}
+    ])[-20:]
+    _save_memory(memory)
+
+
+def recall_memory() -> str:
+    """What the agent remembers from earlier sessions: facts, quiz scores, questions missed."""
+    memory = load_memory()
+    lines = [f"- {n}" for n in memory["notes"]]
+    for q in memory["quizzes"][-5:]:
+        lines.append(f"- Quiz '{q['title']}': {q['score']} of {q['total']}")
+    missed = [m for q in memory["quizzes"][-5:] for m in q["missed"]][:8]
+    if missed:
+        lines.append("- Questions the user got wrong recently: " + " | ".join(missed))
+    return "\n".join(lines) if lines else "Nothing remembered yet."
+
+
+def forget_everything() -> None:
+    if MEMORY_FILE.exists():
+        MEMORY_FILE.unlink()
+
+
 _extra: dict = {}  # a tool can attach structured data (plan, quiz) to its step through this
 
 
@@ -446,6 +495,10 @@ def describe_call(name: str, args: dict) -> str:
         return f'Calculated {args.get("expression", "")}'
     if name == "wikipedia_lookup":
         return f'Looked up "{args.get("topic", "")}" on Wikipedia'
+    if name == "remember":
+        return f'Remembered: {str(args.get("note", ""))[:60]}'
+    if name == "recall_memory":
+        return "Recalled what it remembers about the user"
     if name == "make_plan":
         steps = args.get("steps")
         return f"Made a plan with {len(steps) if isinstance(steps, list) else 0} steps"
@@ -482,6 +535,8 @@ TOOL_FUNCTIONS = {
     "wikipedia_lookup": wikipedia_lookup,
     "make_plan": make_plan,
     "create_quiz": create_quiz,
+    "remember": remember,
+    "recall_memory": recall_memory,
 }
 
 TOOLS = [
@@ -527,6 +582,20 @@ def _tool(name, description, properties, required):
 
 
 TOOLS += [
+    _tool(
+        "recall_memory",
+        "Read what you remember about the user from earlier sessions: goals, exam dates, quiz scores "
+        "and the questions they got wrong. Use it when planning study work.",
+        {},
+        [],
+    ),
+    _tool(
+        "remember",
+        "Store a lasting fact about the user or their goals (exam date, weak topic, preference) "
+        "so you can use it in later sessions.",
+        {"note": {"type": "string"}},
+        ["note"],
+    ),
     _tool(
         "make_plan",
         "Write a short plan (3 to 6 steps) before starting any multi-part task. The user can see it.",
@@ -595,6 +664,7 @@ How to work:
 - Facts from the documents must be cited like (report.pdf, p.4), using exact file names and page numbers that your tools returned.
 - Use wikipedia_lookup only for background the documents lack. Say clearly when something comes from Wikipedia, and never cite it as a document page.
 - To quiz the user, search and read only the pages you need (a few is enough), then call create_quiz. It shows an interactive quiz, so never write quiz questions or answers in plain text unless the user asks for a text version.
+- Use recall_memory when planning study work or when the user mentions earlier quizzes or goals. Use remember to store lasting facts the user tells you (exam dates, weak topics, preferences).
 - Use calculator for arithmetic.
 - Call save_note only when the user asks to save something. Put the full content in it, including citations.
 - If the documents do not contain the answer, say so. Never guess.
