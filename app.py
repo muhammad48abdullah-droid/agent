@@ -162,6 +162,15 @@ section[data-testid="stSidebar"] .side-note { color: var(--muted); }
 .step { display: flex; gap: 0.6rem; align-items: baseline; color: var(--muted); font-size: 0.88rem; margin: 0.3rem 0; }
 .step .n { border: 1px solid #3A3A3A; border-radius: 5px; padding: 0 0.38rem; font-size: 0.72rem; color: var(--white); }
 
+.step .sec { margin-left: auto; font-size: 0.78rem; }
+.plan-title { color: var(--white); font-size: 0.85rem; font-weight: 600; margin: 0.2rem 0 0.4rem; }
+.plan-item { color: var(--text); font-size: 0.9rem; margin: 0.2rem 0; }
+.verdict { font-size: 0.9rem; margin: 0.1rem 0 0.2rem; }
+.verdict.ok { color: #9AD9A8; }
+.verdict.no { color: #F0A3A3; }
+.why { color: var(--muted); font-size: 0.86rem; margin: 0 0 1rem; }
+.score { font-size: 1.05rem; font-weight: 600; color: var(--white); margin: 0.8rem 0 0.4rem; }
+
 @media (max-width: 640px) {
   .hero { padding-top: 2rem; }
 }
@@ -231,20 +240,74 @@ def show_sources(sources: list) -> None:
             )
 
 
-def show_extras(answer: str, sources: list, steps: list) -> None:
-    """Under an answer: citation check, the agent's steps, and the passages it read."""
-    cited = {(f, int(p)) for f, p in ONE_CITE.findall(answer)}
-    seen = {(h["source"], int(h["page"])) for h in sources}
-    missing = sorted(cited - seen)
-    if missing:
-        names = ", ".join(f"{f} p.{p}" for f, p in missing)
-        st.caption(f"Could not verify: {names}. The agent did not read that page for this answer, "
-                   "so check it yourself.")
+def cite_chip(source: str, page: int) -> str:
+    return (f'<span class="cite"><span class="f">{html.escape(source)}</span>'
+            f'<span class="p">p.{page}</span></span>')
+
+
+def show_quiz(quiz: dict, key: str) -> None:
+    """An interactive multiple-choice quiz: answer, check, see the score and the pages to revise."""
+    done_key = f"{key}-done"
+    done = st.session_state.get(done_key, False)
+    st.markdown(f'<div class="frame-label">{html.escape(quiz["title"])}</div>', unsafe_allow_html=True)
+
+    score, missed = 0, []
+    for i, q in enumerate(quiz["questions"]):
+        st.markdown(f"**{i + 1}. {html.escape(q['question'])}**")
+        st.radio(f"Question {i + 1}", q["options"], index=None, key=f"{key}-q{i}",
+                 disabled=done, label_visibility="collapsed")
+        if done:
+            right = q["options"][q["answer"]]
+            chosen = st.session_state.get(f"{key}-q{i}")
+            if chosen == right:
+                score += 1
+                verdict = '<div class="verdict ok">Correct</div>'
+            else:
+                missed.append(q)
+                verdict = f'<div class="verdict no">Answer: {html.escape(right)}</div>'
+            why = html.escape(q["explanation"]) if q["explanation"] else ""
+            chip = cite_chip(q["source"], q["page"]) if q["source"] and q["page"] else ""
+            st.markdown(f'{verdict}<div class="why">{why} {chip}</div>', unsafe_allow_html=True)
+
+    if not done:
+        if st.button("Check answers", key=f"{key}-check"):
+            st.session_state[done_key] = True
+            st.rerun()
+    else:
+        total = len(quiz["questions"])
+        st.markdown(f'<div class="score">Score: {score} of {total}</div>', unsafe_allow_html=True)
+        if missed and st.button("Quiz me on what I missed", key=f"{key}-redo"):
+            topics = "; ".join(q["question"] for q in missed)
+            st.session_state.pending = (
+                f"I got these quiz questions wrong: {topics}. "
+                "Make a new 5-question quiz that practises these topics."
+            )
+            st.rerun()
+
+
+def show_extras(answer: str, sources: list, steps: list, key: str) -> None:
+    """Under an answer: quizzes, grounding check, the agent's plan and steps, and its sources."""
+    for n, step in enumerate(steps):
+        if "quiz" in step:
+            show_quiz(step["quiz"], f"{key}-{n}")
+
+    for w in rag_agent.grounding_report(answer, sources)[:3]:
+        st.caption(f'Check this claim: "{w["claim"]}" ({w["cite"]}). {w["reason"]}')
+
     if steps:
         with st.expander(f"Agent steps ({len(steps)})"):
+            plan = next((x["plan"] for x in steps if "plan" in x), None)
+            if plan:
+                items = "".join(f'<div class="plan-item">{i}. {html.escape(t)}</div>'
+                                for i, t in enumerate(plan["steps"], 1))
+                st.markdown(f'<div class="plan-title">Plan: {html.escape(plan["goal"])}</div>{items}',
+                            unsafe_allow_html=True)
+                st.markdown('<div class="plan-title" style="margin-top:0.9rem">What it did</div>',
+                            unsafe_allow_html=True)
             rows = "".join(
-                f'<div class="step"><span class="n">{i}</span><span>{html.escape(s["summary"])}</span></div>'
-                for i, s in enumerate(steps, 1)
+                f'<div class="step"><span class="n">{i}</span><span>{html.escape(x["summary"])}</span>'
+                f'<span class="sec">{x.get("seconds", 0)}s</span></div>'
+                for i, x in enumerate(steps, 1)
             )
             st.markdown(rows, unsafe_allow_html=True)
     show_sources(sources)
@@ -468,16 +531,16 @@ if st.session_state.display or st.session_state.pending:
 else:
     hero("What would you like to do?", f"{count} document{plural} ready. Ask questions, get a quiz, or plan your revision.")
 
-for role, text, sources, steps in st.session_state.display:
+for idx, (role, text, sources, steps) in enumerate(st.session_state.display):
     with st.chat_message(role):
         st.markdown(render_answer(text) if role == "assistant" else html.escape(text),
                     unsafe_allow_html=True)
         if role == "assistant":
-            show_extras(text, sources, steps)
+            show_extras(text, sources, steps, key=f"m{idx}")
 
 STARTERS = {
     "Summarize": "Summarize these documents",
-    "Make a quiz": "Create a 5-question quiz from these documents, with answers and page citations",
+    "Quiz me": "Quiz me with 5 questions from these documents",
     "Study plan": "Make a 3-day revision plan from these documents and save it as a note",
 }
 if not st.session_state.display and not st.session_state.pending:
@@ -499,7 +562,7 @@ if question:
 
     with st.chat_message("assistant"):
         answer, sources, steps = stream_answer(question)
-        show_extras(answer, sources, steps)
+        show_extras(answer, sources, steps, key=f"m{len(st.session_state.display)}")
     st.session_state.display.append(("assistant", answer, sources, steps))
     if any(step["tool"] == "save_note" for step in steps):
         st.rerun()  # refresh the sidebar so the new note shows up
