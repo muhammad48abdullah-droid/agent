@@ -24,6 +24,11 @@ NOT_FOUND = guardrails.NOT_FOUND
 _ITEM = r"[\w\-.]+\.(?:pdf|txt|md)\s*,\s*pp?\.?\s*\d+(?:\s*,\s*\u00a7[^()\];]+)?"
 CITE_ITEM = re.compile(r"([\w\-.]+\.(?:pdf|txt|md))\s*,\s*pp?\.?\s*(\d+)(?:\s*,\s*\u00a7\s*([^()\];]+))?", re.I)
 CITE_PAREN = re.compile(rf"\(\s*{_ITEM}(?:\s*;\s*{_ITEM})*\s*\)", re.I)
+MIN_WORDS_BULLET = 3      # a bullet with at least this many content words is treated as a claim
+MIN_WORDS_SENTENCE = 5    # a plain sentence needs more words before it counts as a claim
+_IMPERATIVES = {"review", "study", "practice", "practise", "read", "revise", "complete", "take", "spend",
+                "focus", "attempt", "write", "make", "create", "repeat", "try", "use", "check", "summarize",
+                "summarise", "memorize", "memorise", "revisit", "go", "do", "start", "finish"}
 _LABEL_NUMBERS = re.compile(r"\b(?:day|step|week|part|question|q|task|session|round|section|chapter)\s*\d+\b", re.I)
 
 
@@ -120,7 +125,10 @@ def verify_report(report: str, judge=None) -> dict:
             bare = CITE_ITEM.sub("", bare)
             bare = re.sub(r"\(\s*\)", "", bare).strip()
             bare = re.sub(r"\s+([.,;:!?])", r"\1", bare)
-            if len(ra.tokenize(bare)) < 5 or NOT_FOUND.lower() in sentence.lower():
+            first = (re.findall(r"[A-Za-z]+", bare) or [""])[0].lower()
+            minimum = MIN_WORDS_BULLET if prefix else MIN_WORDS_SENTENCE
+            # study instructions ("Review SQL joins") are directions, not claims about the document
+            if len(ra.tokenize(bare)) < minimum or first in _IMPERATIVES or NOT_FOUND.lower() in sentence.lower():
                 parts.append(sentence)
                 continue
             claim = _evaluate(bare, [(f, int(p), (s or "").strip() or None) for f, p, s in CITE_ITEM.findall(sentence)])
