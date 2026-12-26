@@ -15,10 +15,15 @@ Deploy free on Streamlit Community Cloud. Add these under App settings -> Secret
 
 import hmac
 import html
+import json
 import os
 import re
 
 import streamlit as st
+
+import guardrails
+import memory
+import schemas
 
 st.set_page_config(page_title="Pagewise", page_icon="📄", layout="centered",
                    initial_sidebar_state="expanded")
@@ -186,6 +191,20 @@ section[data-testid="stSidebar"] .side-note { color: var(--muted); }
 .task.failed .ts { color: #F0A3A3; }
 .issue { color: var(--muted); font-size: 0.84rem; margin: 0 0 0.5rem 2rem; }
 
+.cite .s { padding: 0.3rem 0.5rem; color: var(--muted); border-left: 1px solid #343434; }
+.nf { display: inline-block; font-size: 0.78rem; font-weight: 600; color: #F0A3A3; border: 1px solid #5A2E2E;
+      border-radius: 6px; padding: 0.08rem 0.4rem; }
+.diff { font-size: 0.72rem; border: 1px solid #3A3A3A; border-radius: 5px; padding: 0.04rem 0.35rem;
+        color: var(--muted); margin-left: 0.3rem; }
+.chunk { border: 1px solid var(--line-soft); border-radius: 10px; padding: 0.6rem 0.75rem; margin: 0.4rem 0; background: var(--panel); }
+.chunk p { color: var(--muted); font-size: 0.86rem; margin: 0.4rem 0 0; line-height: 1.5; }
+.code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 0.76rem; color: var(--muted); word-break: break-all; }
+.task.fallback .ts { color: var(--white); }
+.task.fallback { border-color: #6A6A6A; }
+[data-testid="stProgress"] * { color: var(--muted) !important; }
+[data-testid="stTabs"] button, [data-testid="stTabs"] button p { color: var(--muted) !important; }
+[data-testid="stTabs"] button[aria-selected="true"], [data-testid="stTabs"] button[aria-selected="true"] p { color: var(--white) !important; }
+
 @media (max-width: 640px) {
   .hero { padding-top: 2rem; }
 }
@@ -219,92 +238,128 @@ def hero(title: str = "Work with your documents",
 # Helpers
 # --------------------------------------------------------------------------
 
-ONE_CITE = re.compile(r"([\w\-.]+\.(?:pdf|txt|md))\s*,\s*pp?\.?\s*(\d+)", re.I)
-# A parenthesis that holds nothing but citations, e.g. "(a.pdf, p.2; b.pdf, p.7)"
-CITE_GROUP = re.compile(
-    r"\(\s*((?:[\w\-.]+\.(?:pdf|txt|md)\s*,\s*pp?\.?\s*\d+\s*[;,]?\s*)+)\)", re.I
-)
+_ITEM = r"[\w\-.]+\.(?:pdf|txt|md)\s*,\s*pp?\.?\s*\d+(?:\s*,\s*\u00a7[^()\];]+)?"
+ITEM_RE = re.compile(r"([\w\-.]+\.(?:pdf|txt|md))\s*,\s*pp?\.?\s*(\d+)(?:\s*,\s*\u00a7\s*([^()\];]+?))?(?=\s*[;)]|\s*$)", re.I)
+# A parenthesis that holds nothing but citations, e.g. "(a.pdf, p.2, §Intro; b.pdf, p.7)"
+CITE_PAREN = re.compile(rf"\(\s*({_ITEM}(?:\s*;\s*{_ITEM})*)\s*\)", re.I)
+BARE_RE = re.compile(r"([\w\-.]+\.(?:pdf|txt|md))\s*,\s*pp?\.?\s*(\d+)", re.I)
+NF_RE = re.compile(r"\*\*Not found in document\.\*\*|Not found in document\.")
+NF_HTML = '<span class="nf">Not found in document.</span>'
 
 
 def _chip(m: "re.Match") -> str:
-    return (
-        f'<span class="cite"><span class="f">{m.group(1)}</span>'
-        f'<span class="p">p.{m.group(2)}</span></span>'
-    )
+    section = ""
+    if m.re.groups >= 3 and m.group(3):
+        section = f'<span class="s">{m.group(3).strip()}</span>'
+    return (f'<span class="cite"><span class="f">{m.group(1)}</span>'
+            f'<span class="p">p.{m.group(2)}</span>{section}</span>')
 
 
 def render_answer(text: str) -> str:
-    """Escape HTML, then turn '(file.pdf, p.4)' into a citation tag."""
-    text = text.replace("<", "&lt;")
-    text = CITE_GROUP.sub(lambda m: ONE_CITE.sub(_chip, m.group(1)).strip(), text)
-    return ONE_CITE.sub(_chip, text)  # citations written without their own parentheses
+    """Escape HTML, drop external links and images, turn citations into tags and mark unsupported claims."""
+    text = guardrails.strip_external_links(text).replace("<", "&lt;")
+    text = CITE_PAREN.sub(lambda m: ITEM_RE.sub(_chip, m.group(1)).strip(), text)
+    text = BARE_RE.sub(_chip, text)
+    return NF_RE.sub(NF_HTML, text)
+
+
+def cite_chip(source: str, page: int, section: str | None = None) -> str:
+    sec = f'<span class="s">{html.escape(section)}</span>' if section else ""
+    return (f'<span class="cite"><span class="f">{html.escape(source)}</span>'
+            f'<span class="p">p.{page}</span>{sec}</span>')
 
 
 def show_sources(sources: list) -> None:
-    """Let the reader check the exact passages the answer was built from."""
+    """Let the reader check the exact passages an answer was built from."""
     if not sources:
         return
     with st.expander(f"Sources ({len(sources)} passage{'s' if len(sources) != 1 else ''})"):
         for h in sources:
             text = h["text"]
             snippet = html.escape(text[:420]) + ("..." if len(text) > 420 else "")
-            st.markdown(
-                f'<div class="src"><span class="cite"><span class="f">{html.escape(h["source"])}</span>'
-                f'<span class="p">p.{h["page"]}</span></span><p>{snippet}</p></div>',
-                unsafe_allow_html=True,
-            )
+            st.markdown(f'<div class="src">{cite_chip(h["source"], h["page"], h.get("section"))}<p>{snippet}</p></div>',
+                        unsafe_allow_html=True)
 
 
-def cite_chip(source: str, page: int) -> str:
-    return (f'<span class="cite"><span class="f">{html.escape(source)}</span>'
-            f'<span class="p">p.{page}</span></span>')
+# --------------------------------------------------------------------------
+# Quiz: answer, grade with the grade_attempt tool, update mastery
+# --------------------------------------------------------------------------
+
+def practice_weak(topics: list) -> None:
+    """Button callback: set up a mission that practises the weak topics."""
+    st.session_state.mission_goal = "Quiz me on my weak topics: " + "; ".join(topics)
+    st.session_state.mode = "Mission"
+    st.session_state.mission_result = None
+    st.session_state.mission_draft = None
+    st.session_state.mission_refusal = None
 
 
 def show_quiz(quiz: dict, key: str) -> None:
-    """An interactive multiple-choice quiz: answer, check, see the score and the pages to revise."""
+    """An interactive quiz. Grading is done by the grade_attempt tool (no model), and only the
+    distilled per-topic result is saved to memory."""
     done_key = f"{key}-done"
     done = st.session_state.get(done_key, False)
     st.markdown(f'<div class="frame-label">{html.escape(quiz["title"])}</div>', unsafe_allow_html=True)
+    info = quiz.get("verification")
+    if info and info.get("unverified"):
+        st.caption(f'{info["unverified"]} question(s) could not be verified against the document. '
+                   "They are marked and not graded.")
 
-    score, missed = 0, []
     for i, q in enumerate(quiz["questions"]):
-        st.markdown(f"**{i + 1}. {html.escape(q['question'])}**")
+        diff = q.get("difficulty", "medium")
+        flag = ' <span class="nf">unverified</span>' if q.get("verified") is False else ""
+        st.markdown(f"**{i + 1}. {html.escape(q['question'])}** "
+                    f'<span class="diff">{html.escape(diff)}</span>{flag}', unsafe_allow_html=True)
         st.radio(f"Question {i + 1}", q["options"], index=None, key=f"{key}-q{i}",
                  disabled=done, label_visibility="collapsed")
-        if done:
-            right = q["options"][q["answer"]]
-            chosen = st.session_state.get(f"{key}-q{i}")
-            if chosen == right:
-                score += 1
-                verdict = '<div class="verdict ok">Correct</div>'
-            else:
-                missed.append(q)
-                verdict = f'<div class="verdict no">Answer: {html.escape(right)}</div>'
-            why = html.escape(q["explanation"]) if q["explanation"] else ""
-            chip = cite_chip(q["source"], q["page"]) if q["source"] and q["page"] else ""
-            st.markdown(f'{verdict}<div class="why">{why} {chip}</div>', unsafe_allow_html=True)
 
     if not done:
         if st.button("Check answers", key=f"{key}-check"):
             st.session_state[done_key] = True
             st.rerun()
-    else:
-        total = len(quiz["questions"])
-        st.markdown(f'<div class="score">Score: {score} of {total}</div>', unsafe_allow_html=True)
-        if not st.session_state.get(f"{key}-recorded"):
-            rag_agent.record_quiz_result(quiz["title"], score, total, [q["question"] for q in missed])
-            st.session_state[f"{key}-recorded"] = True
-        if missed and st.button("Quiz me on what I missed", key=f"{key}-redo"):
-            topics = "; ".join(q["question"] for q in missed)
-            st.session_state.pending = (
-                f"I got these quiz questions wrong: {topics}. "
-                "Make a new 5-question quiz that practises these topics."
-            )
-            st.rerun()
+        return
 
+    answers = []
+    for i, q in enumerate(quiz["questions"]):
+        chosen = st.session_state.get(f"{key}-q{i}")
+        answers.append(q["options"].index(chosen) if chosen in q["options"] else None)
+    try:
+        graded = tools.call_tool(tools.ToolContext("ui"), "grade_attempt", {"quiz": quiz, "answers": answers})
+    except tools.ToolError as e:
+        st.error(str(e))
+        return
+
+    for r, q in zip(graded["results"], quiz["questions"]):
+        ref = r.get("page_ref") or {}
+        chip = cite_chip(ref["source"], ref["page"], ref.get("section")) if ref.get("source") else ""
+        if not r["counted"]:
+            verdict, why = '<div class="verdict">Not graded</div>', f'<span class="nf">{html.escape(q["explanation"])}</span>'
+        elif r["correct"]:
+            verdict, why = '<div class="verdict ok">Correct</div>', html.escape(q["explanation"])
+        else:
+            picked = f" You chose: {html.escape(q['options'][r['chosen']])}." if r["chosen"] is not None else " No answer."
+            verdict = f'<div class="verdict no">Answer: {html.escape(q["options"][r["answer"]])}.{picked}</div>'
+            why = html.escape(q["explanation"])
+        st.markdown(f'{verdict}<div class="why">{why} {chip}</div>', unsafe_allow_html=True)
+
+    st.markdown(f'<div class="score">Score: {graded["score"]} of {graded["total"]}</div>', unsafe_allow_html=True)
+    if not st.session_state.get(f"{key}-recorded") and graded["by_topic"]:
+        memory.update_mastery(graded["by_topic"])
+        st.session_state[f"{key}-recorded"] = True
+    if graded["by_topic"]:
+        lines = "".join(f'<div class="why" style="margin:0">{html.escape(t)}: {v["correct"]} of {v["total"]}</div>'
+                        for t, v in graded["by_topic"].items())
+        st.markdown(f'<div class="side-label">By topic</div>{lines}', unsafe_allow_html=True)
+    if graded["weak_topics"]:
+        st.button("Practice my weak topics", key=f"{key}-redo", on_click=practice_weak, args=(graded["weak_topics"],))
+
+
+# --------------------------------------------------------------------------
+# Chat: what appears under an answer
+# --------------------------------------------------------------------------
 
 def show_extras(answer: str, sources: list, steps: list, key: str) -> None:
-    """Under an answer: quizzes, grounding check, the agent's plan and steps, and its sources."""
+    """Under a chat answer: quizzes, grounding check, the agent's plan and steps, and its sources."""
     for n, step in enumerate(steps):
         if "quiz" in step:
             show_quiz(step["quiz"], f"{key}-{n}")
@@ -331,8 +386,14 @@ def show_extras(answer: str, sources: list, steps: list, key: str) -> None:
     show_sources(sources)
 
 
-STATUS_LABEL = {"queued": "Queued", "running": "Working", "retrying": "Retrying",
+# --------------------------------------------------------------------------
+# Mission: plan editor, live board, result with per-step artifacts
+# --------------------------------------------------------------------------
+
+STATUS_LABEL = {"queued": "Queued", "running": "Working", "retrying": "Retrying", "fallback": "Fallback",
                 "done": "Done", "warn": "Needs a check", "failed": "Failed"}
+KIND_HELP = {"summarize": "cited summary (map-reduce for big files)", "entities": "dates, terms, definitions",
+             "quiz": "verified multiple-choice quiz", "research": "search and read, then report"}
 
 
 def progress_html(tasks: list) -> str:
@@ -344,96 +405,229 @@ def progress_html(tasks: list) -> str:
     return f'<div class="tasks">{rows}</div>'
 
 
-def run_mission_live(goal: str) -> None:
-    """Run a mission and show the task board updating as the agent works."""
+def run_mission_live(goal: str, tasks: list, skipped: list) -> None:
+    """Run an approved plan and show the task board and map-reduce progress as the agent works."""
     for k in [k for k in st.session_state if str(k).startswith("mission-")]:
         del st.session_state[k]  # forget the previous mission's quiz answers
-    tasks: list = []
-    stage, board = st.empty(), st.empty()
+    board_tasks: list = []
+    stage, board, bar = st.empty(), st.empty(), st.empty()
     result = None
     try:
-        for ev in mission.run_mission(goal):
+        for ev in mission.run_mission(goal, tasks=tasks, skipped=skipped):
             kind = ev[0]
+            if kind == "refused":
+                stage.empty()
+                st.warning(ev[1])
+                return
             if kind == "stage":
                 stage.markdown(f'<div class="side-note">{html.escape(ev[1])}</div>', unsafe_allow_html=True)
             elif kind == "plan":
-                tasks = [{"title": t["title"], "status": "queued"} for t in ev[1]]
+                board_tasks = [{"title": t["title"], "status": "queued"} for t in ev[1]]
             elif kind == "task":
-                tasks[ev[1]]["status"] = ev[2]
+                board_tasks[ev[1]]["status"] = ev[2]
             elif kind == "replan":
-                tasks = tasks[: ev[1]] + [{"title": t["title"], "status": "queued"} for t in ev[2]]
+                board_tasks = board_tasks[: ev[1]] + [{"title": t["title"], "status": "queued"} for t in ev[2]]
+            elif kind == "progress":
+                p = ev[1]
+                frac = (p["done"] / max(p["total"], 1)) * (0.8 if p["stage"] == "map" else 0.2)
+                frac += 0.8 if p["stage"] == "reduce" else 0.0
+                verb = "Reading" if p["stage"] == "map" else "Merging"
+                bar.progress(min(frac, 1.0), text=f'{verb}: {p["label"]} ({min(p["done"] + 1, p["total"])} of {p["total"]})')
+            elif kind == "verify":
+                s = ev[1]["stats"]
+                stage.markdown(f'<div class="side-note">Fact check: {s["total"] - s["unsupported"]} of {s["total"]} '
+                               f'claims backed by the document</div>', unsafe_allow_html=True)
             elif kind == "done":
                 result = ev[1]
-            board.markdown(progress_html(tasks), unsafe_allow_html=True)
+            board.markdown(progress_html(board_tasks), unsafe_allow_html=True)
     except Exception as e:
         stage.empty()
         st.error(str(e) if isinstance(e, RuntimeError) else friendly_error(e))
         return
     st.session_state.mission_result = result
+    st.session_state.mission_draft = None
     st.rerun()
 
 
+def show_step_artifacts(index: int, t: dict) -> None:
+    """One step's artifacts: output, retrieved chunks, tool calls, model usage, checks."""
+    tr, usage = t["trace"], t["trace"]["llm"]
+    tokens = usage["prompt_tokens"] + usage["completion_tokens"]
+    label = (f"{index}. {t['title']}  |  {t['kind']}  |  {STATUS_LABEL[t['status']].lower()}  |  "
+             f"{tr['seconds']}s  |  {tokens} tokens")
+    with st.expander(label):
+        out, chunks, calls, model, checks = st.tabs(["Output", "Retrieved chunks", "Tool calls", "Model usage", "Checks"])
+        with out:
+            st.markdown(render_answer(t["text"]) or "No output.", unsafe_allow_html=True)
+            st.caption(f"Instruction: {t['instruction']}")
+        with chunks:
+            if not tr["chunks"]:
+                st.caption("This step retrieved no passages.")
+            for c in tr["chunks"]:
+                note = ' <span class="nf">instruction-like text removed</span>' if c.get("flagged") else ""
+                snippet = html.escape(c["text"][:500]) + ("..." if len(c["text"]) > 500 else "")
+                score = f' <span class="diff">score {c["score"]}</span>' if c.get("score") else ""
+                st.markdown(f'<div class="chunk">{cite_chip(c["source"], c["page"], c.get("section"))}{score}{note}'
+                            f"<p>{snippet}</p></div>", unsafe_allow_html=True)
+        with calls:
+            if not tr["tool_calls"]:
+                st.caption("No tools were called.")
+            rows = ""
+            for n, c in enumerate(tr["tool_calls"], 1):
+                err = f' <span class="nf">{html.escape(str(c["error"])[:120])}</span>' if c.get("error") else ""
+                rows += (f'<div class="step"><span class="n">{n}</span><span>{html.escape(c["summary"] or c["tool"])}{err}</span>'
+                         f'<span class="sec">{c["seconds"]}s</span></div>'
+                         f'<div class="issue"><span class="code">{html.escape(json.dumps(c["args"], default=str)[:240])}</span></div>')
+            st.markdown(rows, unsafe_allow_html=True)
+        with model:
+            rows = "".join(
+                f'<div class="step"><span>{html.escape(e["label"])}</span><span class="sec">'
+                f'{e["prompt_tokens"]} in, {e["completion_tokens"]} out, {e["seconds"]}s</span></div>'
+                for e in usage["entries"])
+            st.markdown(rows or "No model calls.", unsafe_allow_html=True)
+            if usage["estimated"]:
+                st.caption("Token counts are estimates (about 4 characters per token): the provider did not report usage.")
+        with checks:
+            if t["issues"]:
+                st.markdown("".join(f'<div class="issue" style="margin-left:0">{html.escape(i)}</div>' for i in t["issues"]),
+                            unsafe_allow_html=True)
+            else:
+                st.caption("Passed every check.")
+            st.caption(f"Attempts: {t['attempts']}")
+            if tr["citations"]:
+                st.markdown("".join(cite_chip(c["source"], c["page"], c.get("section")) + " " for c in tr["citations"]),
+                            unsafe_allow_html=True)
+
+
 def show_mission_result(res: dict) -> None:
-    st.markdown(f'<div class="frame-label">Report for: {html.escape(res["goal"][:100])}</div>',
-                unsafe_allow_html=True)
+    st.markdown(f'<div class="frame-label">Report for: {html.escape(res["goal"][:100])}</div>', unsafe_allow_html=True)
     st.markdown(render_answer(res["report"]), unsafe_allow_html=True)
+
+    s = res["verification"]["stats"]
+    if s["total"]:
+        backed = s["total"] - s["unsupported"]
+        detail = []
+        if s["auto_cited"]:
+            detail.append(f'{s["auto_cited"]} citation(s) added')
+        if s["corrected"]:
+            detail.append(f'{s["corrected"]} corrected')
+        st.caption(f'Fact check: {backed} of {s["total"]} claims are backed by the document'
+                   + (f' ({", ".join(detail)})' if detail else "")
+                   + (f'. {s["unsupported"]} marked "Not found in document."' if s["unsupported"] else "."))
 
     for n, quiz in enumerate(res["quizzes"]):
         show_quiz(quiz, f"mission-{n}")
-    for w in res["weak_claims"][:3]:
-        st.caption(f'Check this claim: "{w["claim"]}" ({w["cite"]}). {w["reason"]}')
-
-    with st.expander("How the agent worked"):
-        rows = ""
-        for i, t in enumerate(res["tasks"], 1):
-            retried = ", retried once" if t["attempts"] > 1 else ""
-            rows += (f'<div class="step"><span class="n">{i}</span>'
-                     f'<span>{html.escape(t["title"])}: {STATUS_LABEL[t["status"]].lower()}{retried}</span></div>')
-            for issue in t["issues"][:2]:
-                rows += f'<div class="issue">{html.escape(issue[:200])}</div>'
-        review = res["review"]
-        if review["complete"]:
-            verdict = "The review found nothing missing."
-        elif review.get("revised"):
-            verdict = "The review found gaps (" + "; ".join(review["gaps"]) + "), and the agent filled them."
-        else:
-            verdict = "The review found gaps (" + "; ".join(review["gaps"]) + ")."
-        rows += f'<div class="why" style="margin-top:0.8rem">{html.escape(verdict)}</div>'
-        rows += (f'<div class="why">{res["model_calls"]} model calls in {res["seconds"]}s. '
-                 f'Saved as the note "{html.escape(res["note_title"])}".</div>')
-        st.markdown(rows, unsafe_allow_html=True)
 
     st.download_button("Download report", res["report"], file_name="mission-report.md", key="mission-dl")
+
+    st.markdown('<div class="frame-label">How the agent worked</div>', unsafe_allow_html=True)
+    for i, t in enumerate(res["tasks"], 1):
+        show_step_artifacts(i, t)
+    if res["skipped"]:
+        st.caption("Skipped by you: " + ", ".join(res["skipped"]))
+
+    review = res["review"]
+    if review["complete"]:
+        verdict = "The review found nothing missing."
+    else:
+        verdict = "The review found gaps (" + "; ".join(review["gaps"]) + ")" + (", and the agent filled them." if review.get("revised") else ".")
+    est = " (estimated)" if res["tokens_estimated"] else ""
+    st.caption(f'{verdict} {res["model_calls"]} model calls, {res["prompt_tokens"] + res["completion_tokens"]} tokens{est}, '
+               f'{res["seconds"]}s. Saved as the note "{res["note_title"]}".')
+
+    flagged = [c for c in res["verification"]["claims"] if c["status"] in ("unsupported", "corrected", "auto_cited")]
+    if flagged:
+        with st.expander(f"Fact-check details ({len(flagged)})"):
+            for c in flagged:
+                st.markdown(f'<div class="step"><span class="n">{c["status"].replace("_", " ")}</span>'
+                            f'<span>{html.escape(c["claim"])}</span></div>', unsafe_allow_html=True)
     show_sources(res["sources"])
 
 
 MISSION_EXAMPLES = {
-    "Exam prep": "Prepare me for an exam on these documents: summarize the key topics, then quiz me on them",
+    "Exam prep": "Prepare me for an exam on these documents: summarize the key topics, list the key terms, then quiz me",
     "Weak spots": "Using what you remember about my quiz results, build a focused revision plan and quiz me on my weak topics",
     "Key facts": "Extract the most important dates, names and numbers from these documents and explain why each matters",
 }
 
 
+def show_plan_editor(draft: dict) -> None:
+    """Edit, skip or approve the planned steps before anything runs."""
+    st.markdown('<div class="frame-label">Proposed plan</div>', unsafe_allow_html=True)
+    st.caption("Edit any step, untick Run to skip it, or add a row. Nothing runs until you approve.")
+    for note in draft.get("notes", []):
+        st.warning(note)
+    rows = [{"Run": True, "Title": t["title"], "Kind": t["kind"], "Instruction": t["instruction"]} for t in draft["tasks"]]
+    edited = st.data_editor(
+        rows, num_rows="dynamic", hide_index=True, use_container_width=True, key=f"plan_editor_{draft['id']}",
+        column_config={
+            "Run": st.column_config.CheckboxColumn("Run", default=True),
+            "Title": st.column_config.TextColumn("Title", required=True),
+            "Kind": st.column_config.SelectboxColumn("Kind", options=list(schemas.STEP_KINDS), default="research", required=True,
+                                                      help=" | ".join(f"{k}: {v}" for k, v in KIND_HELP.items())),
+            "Instruction": st.column_config.TextColumn("Instruction", width="large", required=True),
+        },
+    )
+    records = edited.to_dict("records") if hasattr(edited, "to_dict") else list(edited)
+
+    approved, skipped = [], []
+    for r in records:
+        title, instruction = r.get("Title"), r.get("Instruction")
+        if not (isinstance(title, str) and title.strip() and isinstance(instruction, str) and instruction.strip()):
+            continue
+        if r.get("Run") is False:
+            skipped.append(title.strip())
+        else:
+            kind = r.get("Kind") if r.get("Kind") in schemas.STEP_KINDS else "research"
+            approved.append({"title": title.strip()[:80], "kind": kind, "instruction": instruction.strip()[:500], "run": True})
+
+    left, right = st.columns(2)
+    if left.button("Approve and run", key="plan_approve", use_container_width=True):
+        if not approved:
+            st.warning("Tick at least one step to run.")
+        else:
+            st.session_state.pop("mission_result", None)
+            run_mission_live(draft["goal"], approved, skipped)
+    if right.button("Discard plan", key="plan_discard", use_container_width=True):
+        st.session_state.mission_draft = None
+        st.rerun()
+
+
 def render_mission() -> None:
     st.markdown('<div class="frame-label">Mission</div>', unsafe_allow_html=True)
     st.markdown(
-        '<div class="side-note" style="margin-bottom:0.7rem">Give the agent a goal. It plans, works through '
-        "the tasks on its own, checks each result against the pages, fixes what fails, and hands back a report. "
-        "It can take a minute or two.</div>",
+        '<div class="side-note" style="margin-bottom:0.7rem">Give the agent a goal. It proposes a plan that you can '
+        "edit, skip or approve. Then it works through the steps, checks every claim against the pages, and hands back a report.</div>",
         unsafe_allow_html=True,
     )
     result = st.session_state.get("mission_result")
+    draft = st.session_state.get("mission_draft")
     goal = st.text_area("Goal", key="mission_goal", height=96, label_visibility="collapsed",
                         placeholder="Prepare me for an exam: summarize the key topics, then quiz me on them")
-    if not goal.strip() and not result:
+    if not goal.strip() and not result and not draft:
         cols = st.columns(len(MISSION_EXAMPLES))
         for col, (label, text) in zip(cols, MISSION_EXAMPLES.items()):
             col.button(label, key=f"ex-{label}", use_container_width=True,
                        on_click=lambda t=text: st.session_state.update(mission_goal=t))
-    if st.button("Start mission", key="mission_start") and goal.strip():
-        st.session_state.pop("mission_result", None)
-        run_mission_live(goal.strip())
+
+    if draft:
+        show_plan_editor(draft)
         return
+
+    if st.button("Plan mission", key="mission_plan") and goal.strip():
+        st.session_state.pop("mission_result", None)
+        st.session_state.mission_refusal = None
+        with st.spinner("Checking the request and writing a plan"):
+            proposal = mission.draft_plan(goal.strip())
+        if proposal["ok"]:
+            st.session_state.draft_counter = st.session_state.get("draft_counter", 0) + 1
+            st.session_state.mission_draft = {"goal": goal.strip(), "tasks": proposal["tasks"],
+                                              "notes": proposal["notes"], "id": st.session_state.draft_counter}
+        else:
+            st.session_state.mission_refusal = proposal["reason"]
+        st.rerun()
+    if st.session_state.get("mission_refusal"):
+        st.warning(st.session_state.mission_refusal)
     if result:
         show_mission_result(result)
 
@@ -541,6 +735,7 @@ os.environ["LLM_API_KEY"] = api_key
 # (it also reads LLM_BASE_URL and LLM_MODEL from the environment).
 import mission  # noqa: E402
 import rag_agent  # noqa: E402
+import tools  # noqa: E402
 
 # --------------------------------------------------------------------------
 # State
@@ -559,19 +754,46 @@ def library() -> dict[str, set[int]]:
     return docs
 
 
+def ingest_notes_for(r: dict) -> list[str]:
+    """Plain-language warnings about how well a file could be read."""
+    notes, name = [], r["source"]
+    if r["status"] in ("empty", "low_text"):
+        hint = "OCR could not read it." if rag_agent.ocr_available() else "OCR is not enabled (see the README)."
+        notes.append(f"{name}: no readable text. It looks like a scanned PDF. {hint}")
+    elif r["status"] == "partial":
+        notes.append(f"{name}: {len(r['low_text_pages'])} of {r['pages']} pages had little text and are not covered.")
+    if r.get("ocr_pages"):
+        notes.append(f"{name}: {r['ocr_pages']} page(s) were read with OCR.")
+    if r["flagged_chunks"]:
+        notes.append(f"{name}: {r['flagged_chunks']} passage(s) contained instruction-like text. "
+                     "It is removed before any model sees it.")
+    return notes
+
+
 def handle_uploads(files) -> bool:
-    """Save newly uploaded files and index them. Returns True if anything new was added."""
+    """Save newly uploaded files and index them page by page with a progress bar.
+    Returns True if anything new was added."""
     st.session_state.indexed_uploads &= {(u.name, u.size) for u in files}
     new_files = [u for u in files if (u.name, u.size) not in st.session_state.indexed_uploads]
     if not new_files:
         return False
     rag_agent.DOCS_DIR.mkdir(exist_ok=True)
-    with st.spinner("Indexing documents"):
-        for u in new_files:
-            safe_name = re.sub(r"[^\w.\-]+", "_", u.name)  # keeps citations readable
-            (rag_agent.DOCS_DIR / safe_name).write_bytes(u.getbuffer())
-            st.session_state.indexed_uploads.add((u.name, u.size))
-        rag_agent.ingest()
+    for u in new_files:
+        safe_name = re.sub(r"[^\w.\-]+", "_", u.name)  # keeps citations readable
+        (rag_agent.DOCS_DIR / safe_name).write_bytes(u.getbuffer())
+        st.session_state.indexed_uploads.add((u.name, u.size))
+
+    bar = st.progress(0.0, text="Starting")
+
+    def on_progress(ev: dict) -> None:
+        verb = "Building the search index for" if ev["stage"] == "index" else "Reading"
+        bar.progress(min(ev["page"] / max(ev["pages"], 1), 1.0),
+                     text=f'{verb} {ev["file"]}: page {ev["page"]} of {ev["pages"]}')
+
+    reports = rag_agent.ingest(progress=on_progress)
+    bar.empty()
+    notes = [n for r in reports for n in ingest_notes_for(r)]
+    st.session_state.ingest_notes = (st.session_state.get("ingest_notes", []) + notes)[-8:]
     return True
 
 
@@ -594,9 +816,18 @@ with st.sidebar:
     st.markdown('<div class="side-label">Documents</div>', unsafe_allow_html=True)
     if docs:
         rows = ""
+        status = rag_agent.library_status()
         for name, pages in sorted(docs.items()):
             ext = name.rsplit(".", 1)[-1].lower()
             meta = f"{len(pages)} page{'s' if len(pages) != 1 else ''}" if ext == "pdf" else "text file"
+            m = status.get(name, {})
+            extras = []
+            if m.get("low_text_pages"):
+                extras.append(f"{len(m['low_text_pages'])} blank")
+            if m.get("flagged_chunks"):
+                extras.append("injection text removed")
+            if extras:
+                meta += ", " + ", ".join(extras)
             rows += (
                 f'<div class="doc"><span class="ext">{html.escape(ext)}</span>'
                 f'<div class="info"><div class="name">{html.escape(name)}</div>'
@@ -612,6 +843,9 @@ with st.sidebar:
     else:
         st.markdown('<div class="side-note">No documents yet. Add your first one on the main page.</div>', unsafe_allow_html=True)
 
+    for note_text in st.session_state.get("ingest_notes", []):
+        st.caption(note_text)
+
     notes = sorted(rag_agent.NOTES_DIR.glob("*.md")) if rag_agent.NOTES_DIR.exists() else []
     if notes:
         st.markdown('<div class="side-label">Saved notes</div>', unsafe_allow_html=True)
@@ -621,10 +855,20 @@ with st.sidebar:
                 st.markdown(body)
                 st.download_button("Download", body, file_name=note.name, key=f"dl-{note.name}")
 
-    with st.expander("What the agent remembers"):
-        st.markdown(rag_agent.recall_memory())
+    with st.expander("Memory and preferences"):
+        prefs = memory.get_preferences()
+        lengths, levels = memory.PREF_ALLOWED["quiz_length"], memory.PREF_ALLOWED["difficulty"]
+        n = st.selectbox("Questions per quiz", lengths, index=lengths.index(prefs["quiz_length"]), key="pref_n")
+        d = st.selectbox("Quiz difficulty", levels, index=levels.index(prefs["difficulty"]), key="pref_d")
+        if n != prefs["quiz_length"]:
+            memory.set_preference("quiz_length", n)
+        if d != prefs["difficulty"]:
+            memory.set_preference("difficulty", d)
+        st.markdown(memory.summary())
+        st.caption("Only preferences, topic mastery scores and a few short facts are stored. "
+                   "Never question text or document content.")
         if st.button("Forget everything", key="forget"):
-            rag_agent.forget_everything()
+            memory.forget_all()
             st.rerun()
 
     if st.session_state.display and st.button("New conversation"):
